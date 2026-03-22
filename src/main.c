@@ -1,3 +1,6 @@
+#define _DEFAULT_SOURCE
+#define _POSIX_C_SOURCE 200809L
+
 #include "attacker_profile.h"
 #include "capture.h"
 #include "parser.h"
