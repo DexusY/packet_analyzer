@@ -1,3 +1,5 @@
-/.claude
+# /.claude
 
 *.o
+
+tcpwatch.exe
