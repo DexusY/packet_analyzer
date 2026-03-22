@@ -1,7 +1,3 @@
-// capture.cpp - raw socket capture layer, this is where we actually talk to the kernel
-// opens AF_PACKET socket, binds to interface, sets promisc mode so we see ALL traffic
-// linux only rn - uses AF_PACKET which is a linux thing
-
 #include "capture.hpp"
 
 #include <atomic>
@@ -21,8 +17,8 @@
 #include <net/ethernet.h>
 #include <arpa/inet.h>
 #else
-// macOS/BSD dont have AF_PACKET so we define what we need to at least compile
-// actual packet capture on mac would need BPF or libpcap
+// Stub definitions so the code at least compiles on non-Linux platforms.
+// Actual capture requires AF_PACKET (Linux only).
 #include <net/ethernet.h>
 #include <arpa/inet.h>
 #ifndef ETH_P_ALL
@@ -42,16 +38,11 @@ struct sockaddr_ll {
 };
 #endif
 
-// max ethernet frame size we'll handle (no jumbo frames sorry)
 static constexpr std::size_t CAPTURE_BUF_SIZE = 65536;
 
-// constructor - opens raw socket n puts NIC in promisc mode
-// promisc = we see everyones packets not just ours, thats the whole point
 CaptureSocket::CaptureSocket(const std::string& interface)
     : iface_(interface)
 {
-    // AF_PACKET + SOCK_RAW = gimme full ethernet frames with headers
-    // ETH_P_ALL = capture every ethertype not just ip
     fd_ = ::socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
     if (fd_ < 0) {
         throw Error(std::string("socket(): ") + std::strerror(errno)
@@ -67,7 +58,6 @@ CaptureSocket::CaptureSocket(const std::string& interface)
     }
 }
 
-// destructor - turns off promisc mode n closes the socket
 CaptureSocket::~CaptureSocket()
 {
     if (fd_ >= 0) {
@@ -76,14 +66,12 @@ CaptureSocket::~CaptureSocket()
     }
 }
 
-// move constructor - just yoink the fd from the other object
 CaptureSocket::CaptureSocket(CaptureSocket&& other) noexcept
     : fd_(other.fd_), iface_(std::move(other.iface_))
 {
     other.fd_ = -1;
 }
 
-// move assignment - same idea, swap ownership of the fd
 CaptureSocket& CaptureSocket::operator=(CaptureSocket&& other) noexcept
 {
     if (this != &other) {
@@ -95,14 +83,11 @@ CaptureSocket& CaptureSocket::operator=(CaptureSocket&& other) noexcept
     return *this;
 }
 
-// the main loop - sits here reading frames til g_running goes false
-// buffer lives on the stack so no heap allocs in the hot path
 void CaptureSocket::loop(std::atomic<bool>& running, FrameCallback cb)
 {
     std::array<uint8_t, CAPTURE_BUF_SIZE> buf{};
 
     while (running.load(std::memory_order_relaxed)) {
-        // recvfrom blocks til a frame shows up
         const ssize_t n = ::recvfrom(fd_,
                                      buf.data(), buf.size(),
                                      0,
@@ -110,7 +95,7 @@ void CaptureSocket::loop(std::atomic<bool>& running, FrameCallback cb)
                                      nullptr);
 
         if (n < 0) {
-            if (errno == EINTR) continue;   // signal interrupted us, just retry
+            if (errno == EINTR) continue;
             throw Error(std::string("recvfrom(): ") + std::strerror(errno));
         }
 
@@ -120,8 +105,7 @@ void CaptureSocket::loop(std::atomic<bool>& running, FrameCallback cb)
     }
 }
 
-// binds socket to a specific interface so we only get frames from that NIC
-// looks up interface index by name (like "eth0" -> 2) then binds
+// Resolves the interface index by name and binds the socket to it.
 void CaptureSocket::bind_to_interface()
 {
     struct ifreq ifr{};
@@ -143,8 +127,7 @@ void CaptureSocket::bind_to_interface()
     }
 }
 
-// toggles promiscuous mode on the interface
-// reads current flags with SIOCGIFFLAGS, flips IFF_PROMISC bit, writes back
+// Reads current interface flags, flips IFF_PROMISC, and writes them back.
 void CaptureSocket::set_promiscuous(bool enable)
 {
     struct ifreq ifr{};
@@ -164,7 +147,6 @@ void CaptureSocket::set_promiscuous(bool enable)
     }
 }
 
-// closes the fd if its open, noexcept so destructor is safe
 void CaptureSocket::close_socket() noexcept
 {
     if (fd_ >= 0) {

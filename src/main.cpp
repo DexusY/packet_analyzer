@@ -1,45 +1,59 @@
-// main.cpp - the brain of tcpwatch, parses cli args n starts sniffing packets
-// basically: args -> signals -> socket -> loop forever til ctrl+c
-
 #include "capture.hpp"
 #include "parser.hpp"
+#include "../modules/detector.hpp"
+#include "../modules/syn_flood/syn_flood.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <vector>
 #include <getopt.h>
 
-// this flag gets flipped to false when u hit ctrl+c
 static std::atomic<bool> g_running{true};
 
-// signal handler - just tells the loop "yo we done"
-static void signal_handler(int) noexcept
+static void signal_handler(int /*sig*/) noexcept
 {
     g_running.store(false, std::memory_order_relaxed);
 }
 
-// hooks SIGINT n SIGTERM so we exit clean instead of just dying
-// SA_RESTART so recvfrom dont get interrupted every time a signal hits
 static void install_signal_handlers()
 {
     struct sigaction sa{};
     sa.sa_handler = signal_handler;
-    sigemptyset(&sa.sa_mask);
+    ::sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
 
     ::sigaction(SIGINT,  &sa, nullptr);
     ::sigaction(SIGTERM, &sa, nullptr);
 }
 
-// cli config - just interface name and verbose flag thats it
+// Register all detection modules here.
+static std::vector<std::unique_ptr<IDetector>> build_detectors()
+{
+    std::vector<std::unique_ptr<IDetector>> detectors;
+
+    {
+        DetectorConfig cfg;
+        cfg.threshold        = 200;
+        cfg.window_seconds   = 1;
+        cfg.completion_ratio = 0.2f;
+        auto d = std::make_unique<SynFloodDetector>();
+        d->init(cfg);
+        detectors.push_back(std::move(d));
+    }
+
+    return detectors;
+}
+
 struct Config {
-    std::string interface = "eth0";
+    std::string interface = "eno1";
     bool        verbose   = false;
 };
 
-// prints help when u pass -h or screw up the args
 static void print_usage(const char* prog)
 {
     std::cout
@@ -51,7 +65,6 @@ static void print_usage(const char* prog)
         << "  -h, --help               Show this message\n";
 }
 
-// parses argv with getopt_long, returns config struct
 static Config parse_args(int argc, char* argv[])
 {
     Config cfg;
@@ -80,15 +93,23 @@ static Config parse_args(int argc, char* argv[])
     return cfg;
 }
 
-// this func parses ethernet -> ip -> tcp packets from raw frame data
-// if its not tcp/ipv4 (like udp, arp, ipv6) we just skip it
-// in verbose mode prints a one-liner per segment
-static void on_frame(const uint8_t* data, std::size_t len, bool verbose)
+static void on_frame(const uint8_t* data, std::size_t len, bool verbose,
+                     std::vector<std::unique_ptr<IDetector>>& detectors)
 {
     auto seg = Parser::parse(data, len);
     if (!seg) return;
 
-    // future detectors plug in here - syn_flood_feed, port_scan_feed etc
+    for (auto& det : detectors) {
+        if (auto alert = det->feed(*seg)) {
+            std::cout
+                << "[ALERT] [" << alert_level_str(alert->level) << "] "
+                << '[' << alert->module << "] "
+                << alert->description
+                << "  dst=" << Parser::ip_to_str(alert->dst_ip)
+                << ':' << alert->dst_port
+                << '\n';
+        }
+    }
 
     if (!verbose) return;
 
@@ -113,11 +134,22 @@ int main(int argc, char* argv[])
     std::cout << "[tcpwatch] starting on interface: " << cfg.interface << '\n';
     std::cout << "[tcpwatch] press Ctrl+C to stop\n";
 
+    auto detectors = build_detectors();
+
     try {
         CaptureSocket cap(cfg.interface);
 
+        auto last_tick = std::chrono::steady_clock::now();
+
         cap.loop(g_running, [&](const uint8_t* data, std::size_t len) {
-            on_frame(data, len, cfg.verbose);
+            on_frame(data, len, cfg.verbose, detectors);
+
+            // Tick detectors once per second to expire stale state.
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_tick >= std::chrono::seconds(1)) {
+                for (auto& det : detectors) det->tick();
+                last_tick = now;
+            }
         });
 
     } catch (const CaptureSocket::Error& e) {

@@ -1,7 +1,3 @@
-// parser.hpp - this parses raw bytes from the wire into actual usable structs
-// goes ethernet -> ipv4 -> tcp, all hand-written no libraries
-// the whole point of this project is to learn how this stuff works under the hood
-
 #pragma once
 
 #include <cstdint>
@@ -11,19 +7,17 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
-// ethernet II header - 14 bytes, the first thing in every frame
-// ether_type tells us whats inside (0x0800 = ipv4, 0x86DD = ipv6)
+// Ethernet II header — 14 bytes.
 struct EtherHeader {
     uint8_t  dst_mac[6];
     uint8_t  src_mac[6];
-    uint16_t ether_type;
+    uint16_t ether_type;    // 0x0800 = IPv4, 0x86DD = IPv6
 } __attribute__((packed));
 
 constexpr uint16_t ETHERTYPE_IPV4 = 0x0800;
 
-// ipv4 header - minimum 20 bytes, can be longer if theres options
-// version_ihl is two fields crammed into one byte cuz networking loves that
-// upper nibble = version (always 4), lower nibble = header length in 32-bit words
+// IPv4 header — minimum 20 bytes.
+// version_ihl: upper nibble = version, lower nibble = header length in 32-bit words.
 struct IPv4Header {
     uint8_t  version_ihl;
     uint8_t  dscp_ecn;
@@ -37,9 +31,8 @@ struct IPv4Header {
     uint32_t dst_ip;
 } __attribute__((packed));
 
-// tcp header - also minimum 20 bytes
-// data_offset_res is another "two fields in one byte" situation
-// upper 4 bits = data offset (header len in 32-bit words), lower 4 = reserved
+// TCP header — minimum 20 bytes.
+// data_offset_res: upper 4 bits = header length in 32-bit words.
 struct TCPHeader {
     uint16_t src_port;
     uint16_t dst_port;
@@ -52,7 +45,6 @@ struct TCPHeader {
     uint16_t urgent_ptr;
 } __attribute__((packed));
 
-// tcp flag bitmasks - u AND these with the flags byte to check whats set
 namespace TCPFlags {
     constexpr uint8_t FIN = 0x01;
     constexpr uint8_t SYN = 0x02;
@@ -64,8 +56,8 @@ namespace TCPFlags {
     constexpr uint8_t CWR = 0x80;
 }
 
-// this is the clean parsed version of a tcp segment in host byte order
-// the rest of the program works with this, never with raw headers directly
+// Parsed TCP segment in host byte order.
+// The rest of the program works with this, never with raw headers directly.
 struct TCPSegment {
     uint32_t src_ip;
     uint32_t dst_ip;
@@ -77,11 +69,9 @@ struct TCPSegment {
     uint8_t  flags;
     uint16_t window_size;
 
-    // points into the original capture buffer, dont free this
-    const uint8_t* payload;
+    const uint8_t* payload;      // points into the original capture buffer
     uint16_t       payload_len;
 
-    // lil helpers to check flags without doing bitwise stuff everywhere
     bool has(uint8_t flag)  const { return (flags & flag) != 0; }
     bool is_syn()           const { return has(TCPFlags::SYN) && !has(TCPFlags::ACK); }
     bool is_syn_ack()       const { return has(TCPFlags::SYN) &&  has(TCPFlags::ACK); }
@@ -90,12 +80,9 @@ struct TCPSegment {
     bool is_ack()           const { return has(TCPFlags::ACK); }
 };
 
-// parser namespace - all stateless free functions
-// returns nullopt on anything malformed so callers just check with if(!result)
+// Stateless parsing functions. Return nullopt on malformed input.
 namespace Parser {
 
-// checks if the frame starts with a valid ethernet header and its ipv4
-// returns where the ip header starts (byte 14) or nullopt if nah
 inline std::optional<std::size_t> ethernet_offset(const uint8_t* frame, std::size_t len)
 {
     constexpr std::size_t ETH_HDR_LEN = 14;
@@ -107,9 +94,8 @@ inline std::optional<std::size_t> ethernet_offset(const uint8_t* frame, std::siz
     return ETH_HDR_LEN;
 }
 
-// finds where tcp header starts by reading the ipv4 header
-// checks protocol field to make sure its actually tcp (protocol 6)
-// IHL field gives us header length cuz ip headers can have variable size options
+// Returns the offset where the TCP header begins, or nullopt if not TCP.
+// Uses the IHL field to account for variable-length IP options.
 inline std::optional<std::size_t> ipv4_offset(const uint8_t* frame, std::size_t len,
                                                 std::size_t ip_start)
 {
@@ -125,9 +111,7 @@ inline std::optional<std::size_t> ipv4_offset(const uint8_t* frame, std::size_t 
     return ip_start + ip_hdr_len;
 }
 
-// the big one - parses a full raw frame: ethernet -> ipv4 -> tcp -> payload
-// converts everything from network byte order to host byte order
-// returns a nice clean TCPSegment or nullopt if the frame aint tcp/ipv4
+// Parses a raw Ethernet frame into a TCPSegment, converting to host byte order.
 inline std::optional<TCPSegment> parse(const uint8_t* frame, std::size_t len)
 {
     auto ip_start = ethernet_offset(frame, len);
@@ -142,14 +126,12 @@ inline std::optional<TCPSegment> parse(const uint8_t* frame, std::size_t len)
     const auto* ip  = reinterpret_cast<const IPv4Header*>(frame + *ip_start);
     const auto* tcp = reinterpret_cast<const TCPHeader*>(frame + *tcp_start);
 
-    // data_offset upper nibble tells us tcp header size in 32-bit words
     const std::size_t tcp_hdr_len = static_cast<std::size_t>(tcp->data_offset_res >> 4) * 4;
     if (tcp_hdr_len < TCP_MIN_LEN) return std::nullopt;
 
     const std::size_t payload_start = *tcp_start + tcp_hdr_len;
     const std::size_t payload_len   = (len > payload_start) ? (len - payload_start) : 0;
 
-    // ntohl/ntohs convert from network byte order (big endian) to whatever the host uses
     TCPSegment seg{};
     seg.src_ip      = ntohl(ip->src_ip);
     seg.dst_ip      = ntohl(ip->dst_ip);
@@ -165,8 +147,7 @@ inline std::optional<TCPSegment> parse(const uint8_t* frame, std::size_t len)
     return seg;
 }
 
-// turns a uint32 ip into "a.b.c.d" string
-// gotta convert back to network order cuz inet_ntop expects that lol
+// Converts a host-order IPv4 address to "a.b.c.d" string.
 inline std::string ip_to_str(uint32_t ip)
 {
     char buf[INET_ADDRSTRLEN];
@@ -175,7 +156,7 @@ inline std::string ip_to_str(uint32_t ip)
     return {buf};
 }
 
-// turns flags byte into readable string like "SYN|ACK" or "RST"
+// Converts a TCP flags byte to a readable string like "SYN|ACK".
 inline std::string flags_to_str(uint8_t flags)
 {
     std::string out;
