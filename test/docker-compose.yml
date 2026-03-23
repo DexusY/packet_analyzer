@@ -1,0 +1,30 @@
+version: "3.8"
+
+services:
+  attacker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tcpwatch_attacker
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    networks:
+      tcpwatch_net:
+        ipv4_address: 172.28.0.10
+
+  target:
+    image: ubuntu:22.04
+    container_name: tcpwatch_target
+    command: ["sleep", "infinity"]
+    networks:
+      tcpwatch_net:
+        ipv4_address: 172.28.0.20
+
+networks:
+  tcpwatch_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+          gateway: 172.28.0.1
