@@ -1,5 +1,7 @@
 #include "rst_injection.h"
 
+#include "../hash_utils.h"
+
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -38,16 +40,6 @@ typedef struct {
 static detector_config_t ri_cfg;
 static ri_entry_t        ri_table[RI_TABLE_SIZE];
 
-static uint32_t flow_hash(uint32_t src, uint32_t dst, uint16_t port)
-{
-    uint64_t v = ((uint64_t)src * 2654435761ULL) ^
-                 ((uint64_t)dst * 40499ULL) ^
-                 ((uint64_t)port * 65537ULL);
-    v = (v ^ (v >> 16)) * 0x45d9f3b;
-    v =  v ^ (v >> 16);
-    return (uint32_t)v;
-}
-
 static ri_entry_t *table_find_or_insert(uint32_t src, uint32_t dst, uint16_t port)
 {
     uint32_t idx = flow_hash(src, dst, port) & RI_TABLE_MASK;
@@ -67,6 +59,8 @@ static ri_entry_t *table_find_or_insert(uint32_t src, uint32_t dst, uint16_t por
         if (e->src_ip == src && e->dst_ip == dst && e->dst_port == port)
             return e;
     }
+    static int warned;
+    if (!warned) { fprintf(stderr, "[rst_injection] hash table full, dropping entries\n"); warned = 1; }
     return NULL;
 }
 

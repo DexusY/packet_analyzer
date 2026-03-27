@@ -21,6 +21,11 @@
   },
   {
     "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o src/config_parser.o src/config_parser.c",
+    "file": "src/config_parser.c"
+  },
+  {
+    "directory": "/home/yako/vscworkspace/packet_analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/detector.o modules/detector.c",
     "file": "modules/detector.c"
   },

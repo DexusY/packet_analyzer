@@ -1,5 +1,7 @@
 #include "xmas_scan.h"
 
+#include "../hash_utils.h"
+
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -31,25 +33,6 @@ typedef struct {
 static detector_config_t xs_cfg;
 static xs_entry_t        xs_table[XS_TABLE_SIZE];
 
-static uint32_t ip_hash(uint32_t ip)
-{
-    ip = ((ip >> 16) ^ ip) * 0x45d9f3b;
-    ip = ((ip >> 16) ^ ip) * 0x45d9f3b;
-    ip =  (ip >> 16) ^ ip;
-    return ip;
-}
-
-static void port_set_add(uint8_t *set, uint16_t port, uint32_t *unique)
-{
-    uint32_t byte_idx = port / 8;
-    uint8_t  bit_mask = (uint8_t)(1u << (port % 8));
-
-    if (!(set[byte_idx] & bit_mask)) {
-        set[byte_idx] |= bit_mask;
-        (*unique)++;
-    }
-}
-
 static xs_entry_t *table_find_or_insert(uint32_t src_ip)
 {
     uint32_t idx = ip_hash(src_ip) & XS_TABLE_MASK;
@@ -66,6 +49,8 @@ static xs_entry_t *table_find_or_insert(uint32_t src_ip)
         }
         if (e->src_ip == src_ip) return e;
     }
+    static int warned;
+    if (!warned) { fprintf(stderr, "[xmas_scan] hash table full, dropping entries\n"); warned = 1; }
     return NULL;
 }
 

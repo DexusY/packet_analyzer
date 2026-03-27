@@ -1,5 +1,6 @@
 #include "parser.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <arpa/inet.h>
@@ -51,7 +52,7 @@ int parser_parse(const uint8_t *frame, size_t len, tcp_segment_t *out)
     out->flags       = tcp->flags;
     out->window_size = ntohs(tcp->window_size);
     out->payload     = (payload_len > 0) ? (frame + payload_start) : NULL;
-    out->payload_len = (uint16_t)payload_len;
+    out->payload_len = (payload_len <= UINT16_MAX) ? (uint16_t)payload_len : UINT16_MAX;
 
     return 0;
 }
@@ -81,9 +82,5 @@ void parser_flags_to_str(uint8_t flags, char *buf, size_t buf_size)
         pos += nlen;
     }
 
-    if (pos == 0 && buf_size > 4) {
-        memcpy(buf, "NONE", 4);
-        pos = 4;
-    }
     if (pos < buf_size) buf[pos] = '\0';
 }

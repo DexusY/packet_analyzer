@@ -3,6 +3,7 @@
 
 #include "attacker_profile.h"
 #include "capture.h"
+#include "config_parser.h"
 #include "parser.h"
 #include "../modules/detector.h"
 #include "../modules/syn_flood/syn_flood.h"
@@ -114,95 +115,66 @@ static void install_signal_handlers(void)
 static detector_t detectors[MAX_DETECTORS];
 static int        detector_count = 0;
 
-static void register_detectors(void)
+/* Helper: set hardcoded defaults, then overlay values from config file. */
+static detector_config_t make_config(const char *name,
+                                     int enabled, uint32_t threshold,
+                                     uint32_t window_seconds,
+                                     float completion_ratio,
+                                     uint32_t ban_duration)
 {
     detector_config_t cfg;
-    cfg.enabled          = 1;
-    cfg.threshold        = 200;
-    cfg.window_seconds   = 1;
-    cfg.completion_ratio = 0.2f;
-    cfg.ban_duration     = 300;
+    cfg.enabled          = enabled;
+    cfg.threshold        = threshold;
+    cfg.window_seconds   = window_seconds;
+    cfg.completion_ratio = completion_ratio;
+    cfg.ban_duration     = ban_duration;
 
-    detectors[detector_count] = syn_flood_detector();
-    detectors[detector_count].init(&cfg);
-    detector_count++;
+    /* Overlay with values from config file (fields not present stay default) */
+    config_get(name, &cfg);
 
-    /* Port scan: reuse config but override with port_scan-specific defaults. */
-    cfg.threshold      = 20;      /* unique ports within window */
-    cfg.window_seconds = 5;
-    cfg.ban_duration   = 600;
-    cfg.completion_ratio = 0.0f;  /* not used by port_scan */
+    return cfg;
+}
 
-    detectors[detector_count] = port_scan_detector();
-    detectors[detector_count].init(&cfg);
-    detector_count++;
+static void register_detectors(void)
+{
+    struct {
+        const char *name;
+        detector_t (*ctor)(void);
+        int      enabled;
+        uint32_t threshold;
+        uint32_t window_seconds;
+        float    completion_ratio;
+        uint32_t ban_duration;
+    } defs[] = {
+        { "syn_flood",      syn_flood_detector,      1,  200, 1, 0.2f, 300 },
+        { "port_scan",      port_scan_detector,      1,   20, 5, 0.0f, 600 },
+        { "fin_scan",       fin_scan_detector,       1,   20, 5, 0.0f, 600 },
+        { "xmas_scan",      xmas_scan_detector,      1,   20, 5, 0.0f, 600 },
+        { "ack_scan",       ack_scan_detector,       1,   20, 5, 0.0f, 600 },
+        { "synack_flood",   synack_flood_detector,   1,  200, 1, 0.0f, 300 },
+        { "ack_flood",      ack_flood_detector,      1, 1000, 1, 0.0f, 300 },
+        { "rst_injection",  rst_injection_detector,  1,    5, 3, 0.0f, 600 },
+        { "fin_injection",  fin_injection_detector,  1,    5, 3, 0.0f, 600 },
+        { "session_hijack", session_hijack_detector, 1,    8,10, 0.0f, 600 },
+        { "sockstress",     sockstress_detector,     1,   20, 5, 0.8f, 600 },
+    };
 
-    /* FIN / XMAS / ACK scans: same thresholds as port_scan. */
-    detectors[detector_count] = fin_scan_detector();
-    detectors[detector_count].init(&cfg);
-    detector_count++;
+    int count = (int)(sizeof(defs) / sizeof(defs[0]));
+    for (int i = 0; i < count && detector_count < MAX_DETECTORS; i++) {
+        detector_config_t cfg = make_config(
+            defs[i].name, defs[i].enabled, defs[i].threshold,
+            defs[i].window_seconds, defs[i].completion_ratio,
+            defs[i].ban_duration);
 
-    detectors[detector_count] = xmas_scan_detector();
-    detectors[detector_count].init(&cfg);
-    detector_count++;
-
-    detectors[detector_count] = ack_scan_detector();
-    detectors[detector_count].init(&cfg);
-    detector_count++;
-
-    /* SYN-ACK flood and ACK flood: volume-based, same window as syn_flood. */
-    cfg.threshold      = 200;
-    cfg.window_seconds = 1;
-    cfg.ban_duration   = 300;
-
-    detectors[detector_count] = synack_flood_detector();
-    detectors[detector_count].init(&cfg);
-    detector_count++;
-
-    detectors[detector_count] = ack_flood_detector();
-    detectors[detector_count].init(&cfg);
-    detector_count++;
-
-    /* RST / FIN injection: low threshold — even a few duplicate RST/FIN
-       packets for the same connection is abnormal. */
-    cfg.threshold      = 5;
-    cfg.window_seconds = 3;
-    cfg.ban_duration   = 600;
-
-    detectors[detector_count] = rst_injection_detector();
-    detectors[detector_count].init(&cfg);
-    detector_count++;
-
-    detectors[detector_count] = fin_injection_detector();
-    detectors[detector_count].init(&cfg);
-    detector_count++;
-
-    /* Session hijack: suspicion score threshold within a window.
-       Score accumulates from TTL shifts (3pts), window shifts (2pts),
-       SEQ anomalies (3-4pts).  Threshold=8 means ~2 strong anomalies. */
-    cfg.threshold      = 8;
-    cfg.window_seconds = 10;
-    cfg.ban_duration   = 600;
-
-    detectors[detector_count] = session_hijack_detector();
-    detectors[detector_count].init(&cfg);
-    detector_count++;
-
-    /* Sockstress: many zero-window ACKs from one source to one endpoint.
-       threshold = minimum zero-window ACK count,
-       completion_ratio = minimum fraction that must be zero-window (0.8 = 80%). */
-    cfg.threshold        = 20;
-    cfg.window_seconds   = 5;
-    cfg.completion_ratio = 0.8f;
-    cfg.ban_duration     = 600;
-
-    detectors[detector_count] = sockstress_detector();
-    detectors[detector_count].init(&cfg);
-    detector_count++;
+        detectors[detector_count] = defs[i].ctor();
+        detectors[detector_count].init(&cfg);
+        detector_count++;
+    }
 }
 
 typedef struct {
     char interface[16];
+    char config_path[256];
     int  verbose;
 } config_t;
 
@@ -212,6 +184,7 @@ static void print_usage(const char *prog)
            "\n"
            "Options:\n"
            "  -i, --interface <name>   Network interface to capture on (default: eno1)\n"
+           "  -c, --config <path>      Path to thresholds config file\n"
            "  -v, --verbose            Print every TCP segment (not just anomalies)\n"
            "  -h, --help               Show this message\n",
            prog);
@@ -225,15 +198,23 @@ static config_t parse_args(int argc, char *argv[])
 
     static const struct option long_opts[] = {
         {"interface", required_argument, NULL, 'i'},
+        {"config",    required_argument, NULL, 'c'},
         {"verbose",   no_argument,       NULL, 'v'},
         {"help",      no_argument,       NULL, 'h'},
         {NULL,        0,                 NULL,  0 }
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "i:vh", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "i:c:vh", long_opts, NULL)) != -1) {
         switch (opt) {
-            case 'i': strncpy(cfg.interface, optarg, sizeof(cfg.interface) - 1); break;
+            case 'i':
+                strncpy(cfg.interface, optarg, sizeof(cfg.interface) - 1);
+                cfg.interface[sizeof(cfg.interface) - 1] = '\0';
+                break;
+            case 'c':
+                strncpy(cfg.config_path, optarg, sizeof(cfg.config_path) - 1);
+                cfg.config_path[sizeof(cfg.config_path) - 1] = '\0';
+                break;
             case 'v': cfg.verbose = 1; break;
             case 'h': print_usage(argv[0]); exit(EXIT_SUCCESS);
             default:  print_usage(argv[0]); exit(EXIT_FAILURE);
@@ -257,6 +238,8 @@ static void on_frame(const uint8_t *data, size_t len, void *user)
 
     ap_feed_packet(&seg);
 
+#define ALERT_FMT "[ALERT] [%s] [%s] %s  src=%s  dst=%s:%u"
+
     char src_str[16], dst_str[16];
 
     for (int i = 0; i < detector_count; i++) {
@@ -265,21 +248,19 @@ static void on_frame(const uint8_t *data, size_t len, void *user)
             parser_ip_to_str(alert.src_ip, src_str, sizeof(src_str));
             parser_ip_to_str(alert.dst_ip, dst_str, sizeof(dst_str));
 
-            printf("[ALERT] [%s] [%s] %s  src=%s  dst=%s:%u\n",
-                   alert_level_str(alert.level),
-                   alert.module,
-                   alert.description,
-                   src_str, dst_str, alert.dst_port);
+            const char *lvl = alert_level_str(alert.level);
 
-            log_write("[ALERT] [%s] [%s] %s  src=%s  dst=%s:%u",
-                      alert_level_str(alert.level),
-                      alert.module,
-                      alert.description,
-                      src_str, dst_str, alert.dst_port);
+            printf(ALERT_FMT "\n", lvl, alert.module,
+                   alert.description, src_str, dst_str, alert.dst_port);
+
+            log_write(ALERT_FMT, lvl, alert.module,
+                      alert.description, src_str, dst_str, alert.dst_port);
 
             ap_record_alert(&alert, &seg);
         }
     }
+
+#undef ALERT_FMT
 
     if (ctx->verbose) {
         char flags_str[32];
@@ -320,6 +301,14 @@ int main(int argc, char *argv[])
 
     log_write("tcpwatch started on interface: %s", cfg.interface);
 
+    if (cfg.config_path[0] != '\0') {
+        if (config_load(cfg.config_path) < 0) {
+            fprintf(stderr, "[tcpwatch] warning: could not load config, using defaults\n");
+        } else {
+            printf("[tcpwatch] loaded config: %s\n", cfg.config_path);
+        }
+    }
+
     ap_init();
     register_detectors();
 
@@ -342,6 +331,8 @@ int main(int argc, char *argv[])
     for (int i = 0; i < detector_count; i++) {
         detectors[i].cleanup();
     }
+
+    config_free();
 
     log_write("tcpwatch stopped cleanly");
     log_close();

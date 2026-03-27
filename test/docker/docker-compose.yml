@@ -3,8 +3,8 @@ version: "3.8"
 services:
   attacker:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: docker/Dockerfile
     container_name: tcpwatch_attacker
     cap_add:
       - NET_ADMIN

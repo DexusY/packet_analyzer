@@ -25,6 +25,7 @@
 typedef struct {
     uint32_t dst_ip;
     uint16_t dst_port;
+    uint32_t src_ip;
     uint32_t ack_count;
     time_t   window_start;
     int      occupied;
@@ -59,6 +60,8 @@ static af_entry_t *table_find_or_insert(uint32_t dst_ip, uint16_t dst_port)
         }
         if (e->dst_ip == dst_ip && e->dst_port == dst_port) return e;
     }
+    static int warned;
+    if (!warned) { fprintf(stderr, "[ack_flood] hash table full, dropping entries\n"); warned = 1; }
     return NULL;
 }
 
@@ -74,6 +77,7 @@ static int evaluate(const af_entry_t *entry, alert_t *out)
     memset(out, 0, sizeof(*out));
     out->level    = level;
     out->module   = "ack_flood";
+    out->src_ip   = entry->src_ip;
     out->dst_ip   = entry->dst_ip;
     out->dst_port = entry->dst_port;
 
@@ -115,6 +119,7 @@ static int af_feed(const tcp_segment_t *seg, alert_t *out)
         entry->window_start = now;
     }
 
+    if (entry->ack_count == 0) entry->src_ip = seg->src_ip;
     entry->ack_count++;
 
     return evaluate(entry, out);

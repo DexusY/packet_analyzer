@@ -1,5 +1,7 @@
 #include "port_scan.h"
 
+#include "../hash_utils.h"
+
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -33,27 +35,6 @@ typedef struct {
 static detector_config_t ps_cfg;
 static ps_entry_t        ps_table[PS_TABLE_SIZE];
 
-/* ---- helpers ---------------------------------------------------------- */
-
-static uint32_t ip_hash(uint32_t ip)
-{
-    ip = ((ip >> 16) ^ ip) * 0x45d9f3b;
-    ip = ((ip >> 16) ^ ip) * 0x45d9f3b;
-    ip =  (ip >> 16) ^ ip;
-    return ip;
-}
-
-static void port_set_add(uint8_t *set, uint16_t port, uint32_t *unique)
-{
-    uint32_t byte_idx = port / 8;
-    uint8_t  bit_mask = (uint8_t)(1u << (port % 8));
-
-    if (!(set[byte_idx] & bit_mask)) {
-        set[byte_idx] |= bit_mask;
-        (*unique)++;
-    }
-}
-
 /* ---- table operations ------------------------------------------------- */
 
 static ps_entry_t *table_find_or_insert(uint32_t src_ip)
@@ -76,7 +57,9 @@ static ps_entry_t *table_find_or_insert(uint32_t src_ip)
         }
     }
 
-    return NULL;    /* table full */
+    static int warned;
+    if (!warned) { fprintf(stderr, "[port_scan] hash table full, dropping entries\n"); warned = 1; }
+    return NULL;
 }
 
 /* ---- alert evaluation ------------------------------------------------- */

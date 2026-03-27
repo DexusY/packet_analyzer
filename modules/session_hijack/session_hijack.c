@@ -113,6 +113,8 @@ static sh_entry_t *table_find_or_insert(uint32_t sip, uint16_t sp,
             e->dst_ip == dip && e->dst_port == dp)
             return e;
     }
+    static int warned;
+    if (!warned) { fprintf(stderr, "[session_hijack] hash table full, dropping entries\n"); warned = 1; }
     return NULL;
 }
 
@@ -200,8 +202,7 @@ static int sh_feed(const tcp_segment_t *seg, alert_t *out)
     /* --- Anomaly checks -------------------------------------------- */
 
     /* 1. TTL shift */
-    int ttl_diff = (int)seg->ttl - (int)e->base_ttl;
-    if (ttl_diff < 0) ttl_diff = -ttl_diff;
+    int ttl_diff = abs((int)seg->ttl - (int)e->base_ttl);
     if (ttl_diff > TTL_SHIFT_MAX) {
         e->suspicion += WEIGHT_TTL_SHIFT;
         e->ttl_shifts++;
@@ -210,9 +211,8 @@ static int sh_feed(const tcp_segment_t *seg, alert_t *out)
 
     /* 2. Window size shift */
     if (e->base_window > 0 && seg->window_size > 0) {
-        uint16_t lo = e->base_window;
-        uint16_t hi = seg->window_size;
-        if (lo > hi) { uint16_t tmp = lo; lo = hi; hi = tmp; }
+        uint16_t lo = (e->base_window < seg->window_size) ? e->base_window : seg->window_size;
+        uint16_t hi = (e->base_window > seg->window_size) ? e->base_window : seg->window_size;
         if (hi / lo >= WIN_SHIFT_RATIO) {
             e->suspicion += WEIGHT_WIN_SHIFT;
             e->win_shifts++;

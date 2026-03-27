@@ -16,6 +16,8 @@
 
 - [Czym jest tcpwatch](#czym-jest-tcpwatch)
 - [Szybki start](#szybki-start)
+- [Docker](#-docker)
+- [Konfiguracja progow detekcji](#-konfiguracja-progow-detekcji)
 - [Parsowanie ramek: Ethernet - IP - TCP](#-parsowanie-ramek-ethernet--ip--tcp)
 - [Glowna petla programu](#-glowna-petla-programu)
 - [Moduly wspomagajace](#-moduly-wspomagajace)
@@ -44,7 +46,7 @@ Przechwytuje surowe ramki Ethernet z interfejsu sieciowego, parsuje je
 reczne az do warstwy TCP, a nastepnie przepuszcza kazdy segment przez
 **11 modulow detekcji** szukajacych znanych wzorcow atakow.
 
-Caly parsing protokolow (Ethernet, IPv4, TCP) jest napisany od zera - bez
+Caly parsing protokolow (Ethernet, IPv4, TCP) jest napisany od zera — bez
 zewnetrznych bibliotek.
 
 ---
@@ -58,12 +60,122 @@ make
 # Uruchomienie (wymaga root lub CAP_NET_RAW)
 sudo ./tcpwatch -i eno1
 
+# Uruchomienie z plikiem konfiguracyjnym progow
+sudo ./tcpwatch -i eno1 -c conf/thresholds.conf
+
 # Tryb verbose — wypisuje kazdy pakiet TCP
 sudo ./tcpwatch -i eno1 -v
 
 # Pomoc
 ./tcpwatch --help
 ```
+
+### Opcje CLI
+
+| Flaga | Opis |
+|-------|------|
+| `-i`, `--interface <name>` | Interfejs sieciowy do nasluchu (domyslnie: `eno1`) |
+| `-c`, `--config <path>` | Sciezka do pliku konfiguracyjnego progow detekcji |
+| `-v`, `--verbose` | Wyswietla kazdy segment TCP (nie tylko alerty) |
+| `-h`, `--help` | Wyswietla pomoc |
+
+---
+
+## 🐳 Docker
+
+Projekt zawiera Dockerfile umozliwiajacy uruchomienie tcpwatch na dowolnym
+urzadzeniu (np. macOS) bez koniecznosci kompilacji na hoscie.
+
+### Budowanie obrazu
+
+```bash
+# Z katalogu glownego projektu
+docker build -f Docker/Dockerfile -t tcpwatch .
+```
+
+### Uruchomienie
+
+```bash
+# Nasluchwanie na interfejsie hosta
+docker run --rm -it --net=host --cap-add=NET_RAW tcpwatch -i eth0
+
+# Z plikiem konfiguracyjnym
+docker run --rm -it --net=host --cap-add=NET_RAW \
+    -v $(pwd)/conf:/app/conf \
+    tcpwatch -i eth0 -c conf/thresholds.conf
+```
+
+| Flaga Docker | Dlaczego |
+|-------------|----------|
+| `--net=host` | Dostep do interfejsow sieciowych hosta (wymagane do przechwytywania ramek) |
+| `--cap-add=NET_RAW` | Uprawnienie do otwierania raw socketa bez pelnego roota |
+| `-v $(pwd)/conf:/app/conf` | Montowanie katalogu konfiguracji z hosta |
+
+> **Uwaga (macOS):** Docker Desktop na macOS uruchamia kontenery w lekkiej maszynie
+> wirtualnej Linux. Flaga `--net=host` daje dostep do interfejsow tej VM (np. `eth0`),
+> nie bezposrednio do interfejsow macOS. Ruch przechodzacy przez siec Docker bedzie
+> widoczny.
+
+---
+
+## 🔧 Konfiguracja progow detekcji
+
+Progi detekcji moga byc wczytane z pliku konfiguracyjnego w formacie INI.
+Domyslny plik znajduje sie w `conf/thresholds.conf`.
+
+### Format pliku
+
+```ini
+# Komentarze zaczynaja sie od #
+# Kazdy modul ma wlasna sekcje [nazwa_modulu]
+
+[syn_flood]
+enabled=1
+threshold=200
+window_seconds=1
+completion_ratio=0.2
+ban_duration=300
+
+[port_scan]
+enabled=1
+threshold=20
+window_seconds=5
+completion_ratio=0.0
+ban_duration=600
+```
+
+### Dostepne parametry
+
+| Parametr | Typ | Opis |
+|----------|-----|------|
+| `enabled` | 0/1 | Wlacz/wylacz modul |
+| `threshold` | uint32 | Prog wyzwalania — znaczenie zalezy od modulu (liczba pakietow, unikalne porty, wynik punktowy) |
+| `threshold` | uint32 | Prog wyzwalania — znaczenie zalezy od modulu (liczba pakietow, unikalne porty, wynik punktowy) |
+| `window_seconds` | uint32 | Okno czasowe detekcji w sekundach |
+| `completion_ratio` | float | Stosunek uzywany przez `syn_flood` (ACK/SYN) i `sockstress` (zero-win/total) |
+| `ban_duration` | uint32 | Czas bana w sekundach (jeszcze nie zaimplementowany) |
+
+### Zachowanie domyslne
+
+Jezeli flaga `-c` nie zostanie podana, tcpwatch uzywa domyslnych wartosci
+wkompilowanych w kod. Jezeli plik konfiguracyjny zostanie podany, ale
+dana sekcja lub klucz jest pominiety — wartosc domyslna pozostaje bez zmian.
+
+### Domyslne wartosci progow
+
+| Modul | threshold | window_seconds | completion_ratio | ban_duration |
+|-------|-----------|----------------|------------------|--------------|
+| `syn_flood` | 200 | 1 | 0.2 | 300 |
+| `port_scan` | 20 | 5 | — | 600 |
+| `fin_scan` | 20 | 5 | — | 600 |
+| `xmas_scan` | 20 | 5 | — | 600 |
+| `ack_scan` | 20 | 5 | — | 600 |
+| `synack_flood` | 200 | 1 | — | 300 |
+| `ack_flood` | 1000 | 1 | — | 300 |
+| `rst_injection` | 5 | 3 | — | 600 |
+| `fin_injection` | 5 | 3 | — | 600 |
+| `session_hijack` | 8 | 10 | — | 600 |
+| `sockstress` | 20 | 5 | 0.8 | 600 |
 
 ---
 
@@ -179,9 +291,10 @@ analizuje inne kombinacje tych pol.
 ```
          main()
            │
-           ├── parse_args()           parsowanie CLI (--interface, --verbose)
+           ├── parse_args()           parsowanie CLI (--interface, --config, --verbose)
            ├── install_signal_handlers()  SIGINT/SIGTERM → g_running = 0
            ├── log_open()             otwarcie logs/<interface>.log
+           ├── config_load()          wczytanie progow z pliku (opcjonalne)
            ├── ap_init()              inicjalizacja profili atakujacych
            ├── register_detectors()   rejestracja 11 modulow detekcji
            ├── capture_init()         otwarcie raw socketa
@@ -211,6 +324,7 @@ analizuje inne kombinacje tych pol.
            │
            ├── capture_destroy()      zamkniecie socketa
            ├── ap_dump_all()          zapis profili do logs/ip/*.profile
+           ├── config_free()          zwolnienie konfiguracji
            ├── cleanup detektorow
            ├── log_close()
            └── exit
@@ -219,8 +333,10 @@ analizuje inne kombinacje tych pol.
 ### Kluczowa zasada
 
 `main.c` **nie wie nic** o logice konkretnych atakow. Zna tylko interfejs
-`detector_t` i iteruje po tablicy detektorow. Dodanie nowego typu ataku =
-nowy plik w `modules/` + rejestracja w `register_detectors()`.
+`detector_t` i iteruje po tablicy detektorow. Rejestracja detektorow jest
+sterowana tabela definicji — kazdy wiersz zawiera nazwe, konstruktor i domyslne
+progi. Dodanie nowego typu ataku = nowy plik w `modules/` + nowy wiersz w tabeli
+`register_detectors()`.
 
 ---
 
@@ -243,7 +359,7 @@ nowy plik w `modules/` + rejestracja w `register_detectors()`.
 |--------|------|
 | **Wejscie** | Surowe bajty ramki + dlugosc |
 | **Wyjscie** | Wypelniona struktura `tcp_segment_t` lub `-1` jesli nie TCP/IPv4 |
-| **Walidacja** | Sprawdza minimalną dlugosc na kazdym etapie (14B Eth, 20B IP, 20B TCP) |
+| **Walidacja** | Sprawdza minimalna dlugosc na kazdym etapie (14B Eth, 20B IP, 20B TCP) |
 | **Byte order** | Konwertuje `ntohs()`/`ntohl()` — siec uzywa big-endian, CPU little-endian |
 | **Pomocnicze** | `parser_ip_to_str()` — IP na string, `parser_flags_to_str()` — flagi na "SYN\|ACK" |
 
@@ -252,9 +368,26 @@ nowy plik w `modules/` + rejestracja w `register_detectors()`.
 | Aspekt | Opis |
 |--------|------|
 | **Trigger** | Kazdy pakiet → `ap_feed_packet()`, kazdy alert → `ap_record_alert()` |
-| **Zbiera** | OS fingerprint (TTL → Linux/Windows/macOS), klasyfikacja IP (prywatny/publiczny), timeline, typy atakow, celowane porty/uslugi |
+| **Zbiera** | OS fingerprint (TTL → Linux/Windows/macOS), klasyfikacja IP (prywatny/publiczny/zarezerwowany/loopback), timeline, typy atakow, celowane porty/uslugi |
 | **Wyjscie** | Pliki `logs/ip/<adres>.profile` z pelnym raportem |
 | **Analiza** | Automatycznie okresla cel ataku (Web/Database/SSH/...) i wzorzec (focused/wide scan/multi-vector) |
+
+### `config_parser.c` — parser konfiguracji INI
+
+| Aspekt | Opis |
+|--------|------|
+| **Format** | Sekcje `[nazwa]`, pary `klucz=wartosc`, komentarze `#` |
+| **API** | `config_load(path)` → wczytanie pliku, `config_get(section, &cfg)` → pobranie ustawien sekcji, `config_free()` → zwolnienie |
+| **Zachowanie** | Pola nieobecne w pliku pozostaja nietkniente — mozna nadpisac tylko wybrane progi |
+| **Limity** | Maks. 32 sekcje, 8 kluczy na sekcje — wystarczajace dla wszystkich detektorow |
+
+### `hash_utils.h` — wspolne funkcje hashujace
+
+| Aspekt | Opis |
+|--------|------|
+| **Typ** | Header-only (`static inline`) — brak pliku `.c`, brak dodatkowej kompilacji |
+| **Funkcje** | `ip_hash()` — hash adresu IPv4, `flow_hash()` — hash 3-krotki (src, dst, port), `port_set_add()` — bitset 65536 portow |
+| **Uzycie** | Wspoldzielony przez 8 detektorow zamiast duplikacji kodu w kazdym module |
 
 ---
 
@@ -380,7 +513,7 @@ Atakujacy                          Cel
 | **Klucz** | IP zrodlowy |
 | **Mechanizm** | Bitset portow — zlicza unikalne porty docelowe |
 | **Warunek alertu** | `unikalne_porty >= 20` w ciagu 5 sekund |
-| **Dlaczego to atak** | Sluzy do mapowania regul firewalla. Goły ACK bez wczesniejszego handshake'u nie powinien isc do wielu roznych portow |
+| **Dlaczego to atak** | Sluzy do mapowania regul firewalla. Goly ACK bez wczesniejszego handshake'u nie powinien isc do wielu roznych portow |
 
 ---
 
@@ -423,7 +556,7 @@ Atakujacy                          Serwer (ofiara)
 | **Co analizuje** | Flagi TCP: zlicza pakiety z **wylacznie** flaga `ACK` |
 | **Klucz** | IP docelowy + port docelowy (endpoint) |
 | **Roznica od ACK Scan** | ACK Scan = wiele **roznych** portow (rekonesans). ACK Flood = **ten sam** port, duza ilosc (DoS) |
-| **Warunek alertu** | `ack_count >= 200` na jeden endpoint w ciagu 1 sekundy |
+| **Warunek alertu** | `ack_count >= 1000` na jeden endpoint w ciagu 1 sekundy |
 | **Okno czasowe** | 1 sekunda |
 
 ---
@@ -466,7 +599,7 @@ Host A ◄────── ustanowione polaczenie ──────► Host B
 |---|---|
 | **Co analizuje** | Flagi TCP: zlicza pakiety z flaga `FIN` (FIN, FIN+ACK, FIN+PSH+ACK) — wyklucza SYN i RST |
 | **Klucz** | (IP zrodlowy, IP docelowy, port docelowy) — konkretne polaczenie |
-| **Roznica od FIN Scan** | FIN Scan = goły FIN do **wielu portow** (rekonesans). FIN Injection = wiele FIN do **tego samego** polaczenia (disruption) |
+| **Roznica od FIN Scan** | FIN Scan = goly FIN do **wielu portow** (rekonesans). FIN Injection = wiele FIN do **tego samego** polaczenia (disruption) |
 | **Warunek alertu** | `fin_count >= 5` dla tego samego polaczenia w ciagu 3 sekund |
 | **Okno czasowe** | 3 sekundy |
 
@@ -546,7 +679,7 @@ Atakujacy                          Serwer (ofiara)
                    │           KATEGORIA: FLOOD (DoS)                │
                    │                                                 │
                    │  syn_flood      SYN → jeden endpoint, masa      │
-                   │  synack_flood   SYN+ACK → reflection na ofiarę  │
+                   │  synack_flood   SYN+ACK → reflection na ofiare  │
                    │  ack_flood      ACK → jeden endpoint, masa      │
                    │  sockstress     ACK(win=0) → wyczerpanie TCB    │
                    └─────────────────────────────────────────────────┘
@@ -575,12 +708,15 @@ tcpwatch/
 │   ├── capture.h               # interfejs capture
 │   ├── parser.c                # Ethernet→IP→TCP parser (reczny, od zera)
 │   ├── parser.h                # struktury naglowkow + tcp_segment_t
+│   ├── config_parser.c         # parser pliku konfiguracyjnego INI
+│   ├── config_parser.h         # interfejs config_load/get/free
 │   ├── attacker_profile.c      # profilowanie atakujacych IP
 │   └── attacker_profile.h
 │
 ├── modules/
 │   ├── detector.h              # wspolny interfejs detector_t + alert_t
 │   ├── detector.c              # helper (alert_level_str)
+│   ├── hash_utils.h            # wspolne funkcje hashujace (header-only)
 │   ├── syn_flood/              # detekcja SYN flood
 │   ├── port_scan/              # detekcja skanowania portow
 │   ├── fin_scan/               # detekcja FIN scan
@@ -592,6 +728,36 @@ tcpwatch/
 │   ├── fin_injection/          # detekcja FIN injection
 │   ├── session_hijack/         # detekcja przejecia sesji TCP
 │   └── sockstress/             # detekcja ataku sockstress
+│
+├── conf/
+│   └── thresholds.conf         # progi detekcji (format INI)
+│
+├── Docker/
+│   └── Dockerfile              # obraz produkcyjny (multi-stage build)
+│
+├── test/
+│   ├── automated/              # testy automatyczne (pytest)
+│   │   ├── conftest.py         # fixtures: budowanie, kontenery, tcpwatch runner
+│   │   ├── requirements.txt    # zaleznosci Pythona (pytest)
+│   │   ├── test_flood_detectors.py
+│   │   └── test_scan_detectors.py
+│   ├── manual/                 # testy reczne (skrypty atakow)
+│   │   ├── start_containers.sh
+│   │   └── attacks/            # skrypty generujace ataki (hping3, nmap, scapy)
+│   │       ├── syn_flood.sh
+│   │       ├── syn_scan.sh
+│   │       ├── fin_scan.sh
+│   │       ├── xmas_scan.sh
+│   │       ├── ack_scan.sh
+│   │       ├── ack_flood.sh
+│   │       ├── synack_flood.sh
+│   │       ├── rst_injection.sh
+│   │       ├── fin_injection.sh
+│   │       ├── sockstress.sh
+│   │       └── session_hijack.sh
+│   └── docker/                 # Docker dla srodowiska testowego
+│       ├── Dockerfile          # obraz atakujacego (Kali Linux + narzedzia)
+│       └── docker-compose.yml  # siec testowa (attacker + target)
 │
 ├── logs/                       # (tworzony automatycznie)
 │   ├── eno1.log                # logi alertow per interfejs
@@ -664,14 +830,14 @@ tcpwatch/
 
 ## 🧪 Testy penetracyjne
 
-Katalog `test/` zawiera testy integracyjne, ktore uruchamiaja prawdziwe ataki
-sieciowe w izolowanym srodowisku Docker i sprawdzaja, czy tcpwatch poprawnie
-je wykrywa.
+Katalog `test/` zawiera testy integracyjne w dwoch wariantach: **automatyczne**
+(pytest) i **reczne** (skrypty bash). Oba korzystaja z izolowanego srodowiska
+Docker do generowania prawdziwych atakow sieciowych.
 
 ### Wymagania
 
 - **Docker** i **Docker Compose** zainstalowane na hoscie
-- **Python 3** z `pytest` (`pip install pytest` lub `pip install -r test/requirements.txt`)
+- **Python 3** z `pytest` (`pip install -r test/automated/requirements.txt`)
 - **sudo** bez hasla (tcpwatch wymaga `CAP_NET_RAW` do otwarcia raw socketa)
 - Kompilator C (GCC) — testy automatycznie wykonuja `make` przed uruchomieniem
 
@@ -687,31 +853,36 @@ Testy korzystaja z dwoch kontenerow Docker polaczonych mostem sieciowym (`172.28
 tcpwatch dziala na hoscie i nasluchuje na interfejsie mostowym (`br-<id>`),
 przechwytujac ruch miedzy kontenerami.
 
-### Procedura uruchomienia
+### Testy automatyczne (pytest)
 
 ```bash
-# 1. Przejdz do katalogu projektu
-cd /sciezka/do/tcpwatch
+# Zainstaluj pytest
+pip install -r test/automated/requirements.txt
 
-# 2. Zainstaluj pytest (jesli jeszcze nie masz)
-pip install -r test/requirements.txt
+# Uruchom wszystkie testy
+sudo pytest test/automated/ -v
 
-# 3. Uruchom wszystkie testy
-sudo pytest test/ -v
+# Tylko testy skanowania
+sudo pytest test/automated/test_scan_detectors.py -v
 
-# 4. Uruchom tylko testy skanowania
-sudo pytest test/test_scan_detectors.py -v
+# Tylko testy flood/injection
+sudo pytest test/automated/test_flood_detectors.py -v
 
-# 5. Uruchom tylko testy flood/injection
-sudo pytest test/test_flood_detectors.py -v
-
-# 6. Uruchom konkretny test
-sudo pytest test/test_scan_detectors.py::TestPortScan -v
+# Konkretny test
+sudo pytest test/automated/test_scan_detectors.py::TestPortScan -v
 ```
 
-> **Uwaga:** `sudo` jest wymagane, poniewaz tcpwatch otwiera raw socket (`AF_PACKET`).
+### Testy reczne
 
-### Co sie dzieje po uruchomieniu
+```bash
+# Uruchom kontenery testowe
+cd test/manual && bash start_containers.sh
+
+# Wykonaj atak reczne w kontenerze
+docker exec tcpwatch_attacker bash /attacks/syn_flood.sh
+```
+
+### Co sie dzieje po uruchomieniu (pytest)
 
 1. `pytest` automatycznie kompiluje tcpwatch (`make clean && make`)
 2. Buduje i uruchamia kontenery Docker (`docker compose up -d`)
@@ -732,7 +903,7 @@ sudo pytest test/test_scan_detectors.py::TestPortScan -v
 
 ### Skrypty atakow
 
-Skrypty w `test/attacks/` sa kopiowane do kontenera atakujacego i wykonywane
+Skrypty w `test/manual/attacks/` sa kopiowane do kontenera atakujacego i wykonywane
 przez `docker exec`. Kazdy skrypt generuje okreslony wzorzec ruchu:
 
 | Skrypt | Atak |
@@ -753,8 +924,8 @@ przez `docker exec`. Kazdy skrypt generuje okreslony wzorzec ruchu:
 
 - **"Bridge interface not found"** — Docker nie utworzyl jeszcze interfejsu mostowego. Sprawdz, czy kontenery dzialaja: `docker ps`
 - **Brak alertow w logach** — sprawdz, czy tcpwatch ma uprawnienia (`sudo`). Sprawdz `logs/<interface>.log`
-- **Timeout na kontenerach** — Docker moze potrzebowac wiecej czasu na pobranie obrazow. Uruchom recznie: `docker compose -f test/docker-compose.yml up -d`
-- **pytest nie znaleziony** — zainstaluj: `pip install -r test/requirements.txt`
+- **Timeout na kontenerach** — Docker moze potrzebowac wiecej czasu na pobranie obrazow. Uruchom recznie: `docker compose -f test/docker/docker-compose.yml up -d`
+- **pytest nie znaleziony** — zainstaluj: `pip install -r test/automated/requirements.txt`
 
 ---
 

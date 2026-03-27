@@ -23,14 +23,15 @@ import pytest
 # Paths                                                                        #
 # --------------------------------------------------------------------------- #
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 TEST_DIR = Path(__file__).resolve().parent
+DOCKER_DIR = PROJECT_ROOT / "test" / "docker"
 BINARY = PROJECT_ROOT / "tcpwatch"
 LOG_DIR = PROJECT_ROOT / "logs"
 
 ATTACKER_IP = "172.28.0.10"
 TARGET_IP = "172.28.0.20"
-COMPOSE_FILE = TEST_DIR / "docker-compose.yml"
+COMPOSE_FILE = DOCKER_DIR / "docker-compose.yml"
 
 
 # --------------------------------------------------------------------------- #
@@ -131,14 +132,14 @@ def docker_env(build_tcpwatch):
     # Build and start containers
     subprocess.run(
         ["docker", "compose", "-f", str(COMPOSE_FILE), "build"],
-        cwd=TEST_DIR,
+        cwd=DOCKER_DIR,
         capture_output=True,
         text=True,
         check=True,
     )
     subprocess.run(
         ["docker", "compose", "-f", str(COMPOSE_FILE), "up", "-d"],
-        cwd=TEST_DIR,
+        cwd=DOCKER_DIR,
         capture_output=True,
         text=True,
         check=True,
@@ -161,7 +162,7 @@ def docker_env(build_tcpwatch):
     # Teardown
     subprocess.run(
         ["docker", "compose", "-f", str(COMPOSE_FILE), "down", "-v"],
-        cwd=TEST_DIR,
+        cwd=DOCKER_DIR,
         capture_output=True,
         text=True,
     )
@@ -171,7 +172,7 @@ def docker_env(build_tcpwatch):
 def bridge_interface(docker_env):
     """Find the host-side bridge interface for the tcpwatch_net network."""
     result = subprocess.run(
-        ["docker", "network", "inspect", "test_tcpwatch_net",
+        ["docker", "network", "inspect", "docker_tcpwatch_net",
          "-f", "{{.Id}}"],
         capture_output=True, text=True,
     )

@@ -1,5 +1,7 @@
 #include "synack_flood.h"
 
+#include "../hash_utils.h"
+
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -25,21 +27,12 @@
 typedef struct {
     uint32_t dst_ip;
     uint32_t synack_count;
-    uint32_t distinct_sources;
     time_t   window_start;
     int      occupied;
 } saf_entry_t;
 
 static detector_config_t saf_cfg;
 static saf_entry_t       saf_table[SAF_TABLE_SIZE];
-
-static uint32_t ip_hash(uint32_t ip)
-{
-    ip = ((ip >> 16) ^ ip) * 0x45d9f3b;
-    ip = ((ip >> 16) ^ ip) * 0x45d9f3b;
-    ip =  (ip >> 16) ^ ip;
-    return ip;
-}
 
 static saf_entry_t *table_find_or_insert(uint32_t dst_ip)
 {
@@ -57,6 +50,8 @@ static saf_entry_t *table_find_or_insert(uint32_t dst_ip)
         }
         if (e->dst_ip == dst_ip) return e;
     }
+    static int warned;
+    if (!warned) { fprintf(stderr, "[synack_flood] hash table full, dropping entries\n"); warned = 1; }
     return NULL;
 }
 

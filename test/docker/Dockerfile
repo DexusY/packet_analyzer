@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         net-tools \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-COPY attacks/ /attacks/
+COPY manual/attacks/ /attacks/
 RUN chmod +x /attacks/*.sh
 
 # Keep container running so tests can exec into it

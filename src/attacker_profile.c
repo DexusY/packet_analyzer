@@ -122,7 +122,11 @@ static void classify_ip(attacker_profile_t *p)
     uint8_t a = (ip >> 24) & 0xFF;
     uint8_t b = (ip >> 16) & 0xFF;
 
-    if (a == 127) {
+    if (ip == 0) {
+        snprintf(p->ip_class, sizeof(p->ip_class), "Unspecified (0.0.0.0)");
+    } else if (a == 0) {
+        snprintf(p->ip_class, sizeof(p->ip_class), "Reserved (0.0.0.0/8)");
+    } else if (a == 127) {
         snprintf(p->ip_class, sizeof(p->ip_class), "Loopback");
     } else if (a == 10) {
         snprintf(p->ip_class, sizeof(p->ip_class), "Private (10.0.0.0/8)");
@@ -172,6 +176,8 @@ static attacker_profile_t *profile_find_or_create(uint32_t src_ip)
         }
         if (p->src_ip == src_ip) return p;
     }
+    static int warned;
+    if (!warned) { fprintf(stderr, "[attacker_profile] profile table full, dropping entries\n"); warned = 1; }
     return NULL;
 }
 
@@ -387,20 +393,27 @@ static void dump_one(const attacker_profile_t *p)
             }
         }
         if (top_cat) {
+            static const struct { const char *cat; const char *desc; } assessments[] = {
+                { "Web",           "targeting web servers (HTTP/HTTPS)"    },
+                { "Database",      "targeting database services"           },
+                { "Remote-access", "targeting remote access (SSH/RDP/VNC)" },
+                { "Mail",          "targeting mail infrastructure"         },
+                { "DNS",           "targeting DNS infrastructure"          },
+                { "File-sharing",  "targeting file sharing services"       },
+            };
+
             fprintf(f, "[Likely Attack Goal]\n");
             fprintf(f, "  Primary target category: %s\n", top_cat);
-            if (strcmp(top_cat, "Web") == 0)
-                fprintf(f, "  Assessment: targeting web servers (HTTP/HTTPS)\n");
-            else if (strcmp(top_cat, "Database") == 0)
-                fprintf(f, "  Assessment: targeting database services\n");
-            else if (strcmp(top_cat, "Remote-access") == 0)
-                fprintf(f, "  Assessment: targeting remote access (SSH/RDP/VNC)\n");
-            else if (strcmp(top_cat, "Mail") == 0)
-                fprintf(f, "  Assessment: targeting mail infrastructure\n");
-            else if (strcmp(top_cat, "DNS") == 0)
-                fprintf(f, "  Assessment: targeting DNS infrastructure\n");
-            else if (strcmp(top_cat, "File-sharing") == 0)
-                fprintf(f, "  Assessment: targeting file sharing services\n");
+
+            const char *desc = NULL;
+            for (size_t i = 0; i < sizeof(assessments) / sizeof(assessments[0]); i++) {
+                if (strcmp(top_cat, assessments[i].cat) == 0) {
+                    desc = assessments[i].desc;
+                    break;
+                }
+            }
+            if (desc)
+                fprintf(f, "  Assessment: %s\n", desc);
             else
                 fprintf(f, "  Assessment: targeting %s services\n", top_cat);
             fprintf(f, "\n");

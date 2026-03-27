@@ -56,7 +56,9 @@ static sf_entry_t *table_find_or_insert(endpoint_key_t key)
         }
     }
 
-    return NULL;    /* table full */
+    static int warned;
+    if (!warned) { fprintf(stderr, "[syn_flood] hash table full, dropping entries\n"); warned = 1; }
+    return NULL;
 }
 
 /* Check thresholds for one endpoint.
