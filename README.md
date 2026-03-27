@@ -33,6 +33,7 @@
   - [Sockstress](#11-sockstress)
 - [Struktura katalogow](#-struktura-katalogow)
 - [Logi i profile atakujacych](#-logi-i-profile-atakujacych)
+- [Testy penetracyjne](#-testy-penetracyjne)
 
 ---
 
@@ -658,6 +659,102 @@ tcpwatch/
   Pattern: Full reconnaissance — multiple methods and targets
   Intensity: High (>10 alerts/sec) — likely scripted attack
 ```
+
+---
+
+## 🧪 Testy penetracyjne
+
+Katalog `test/` zawiera testy integracyjne, ktore uruchamiaja prawdziwe ataki
+sieciowe w izolowanym srodowisku Docker i sprawdzaja, czy tcpwatch poprawnie
+je wykrywa.
+
+### Wymagania
+
+- **Docker** i **Docker Compose** zainstalowane na hoscie
+- **Python 3** z `pytest` (`pip install pytest` lub `pip install -r test/requirements.txt`)
+- **sudo** bez hasla (tcpwatch wymaga `CAP_NET_RAW` do otwarcia raw socketa)
+- Kompilator C (GCC) — testy automatycznie wykonuja `make` przed uruchomieniem
+
+### Architektura testow
+
+Testy korzystaja z dwoch kontenerow Docker polaczonych mostem sieciowym (`172.28.0.0/16`):
+
+| Kontener | IP | Rola |
+|----------|-----|------|
+| `tcpwatch_attacker` | `172.28.0.10` | Kali Linux z nmap, hping3, scapy — generuje ataki |
+| `tcpwatch_target` | `172.28.0.20` | Ubuntu — cel atakow |
+
+tcpwatch dziala na hoscie i nasluchuje na interfejsie mostowym (`br-<id>`),
+przechwytujac ruch miedzy kontenerami.
+
+### Procedura uruchomienia
+
+```bash
+# 1. Przejdz do katalogu projektu
+cd /sciezka/do/tcpwatch
+
+# 2. Zainstaluj pytest (jesli jeszcze nie masz)
+pip install -r test/requirements.txt
+
+# 3. Uruchom wszystkie testy
+sudo pytest test/ -v
+
+# 4. Uruchom tylko testy skanowania
+sudo pytest test/test_scan_detectors.py -v
+
+# 5. Uruchom tylko testy flood/injection
+sudo pytest test/test_flood_detectors.py -v
+
+# 6. Uruchom konkretny test
+sudo pytest test/test_scan_detectors.py::TestPortScan -v
+```
+
+> **Uwaga:** `sudo` jest wymagane, poniewaz tcpwatch otwiera raw socket (`AF_PACKET`).
+
+### Co sie dzieje po uruchomieniu
+
+1. `pytest` automatycznie kompiluje tcpwatch (`make clean && make`)
+2. Buduje i uruchamia kontenery Docker (`docker compose up -d`)
+3. Dla kazdego testu:
+   - Uruchamia tcpwatch na interfejsie mostowym
+   - Wykonuje skrypt ataku w kontenerze atakujacego (np. `hping3`, `nmap`, `scapy`)
+   - Czeka na przetworzenie ruchu
+   - Zatrzymuje tcpwatch (`SIGINT`) i parsuje logi
+   - Sprawdza, czy odpowiedni modul detekcji wygenerował alert
+4. Po zakonczeniu testow konteneryzowane srodowisko jest niszczone (`docker compose down -v`)
+
+### Dostepne testy
+
+| Plik | Testowane moduly | Narzedzie ataku |
+|------|------------------|-----------------|
+| `test_scan_detectors.py` | port_scan, fin_scan, xmas_scan, ack_scan | nmap (`-sS`, `-sF`, `-sX`, `-sA`) |
+| `test_flood_detectors.py` | syn_flood, ack_flood, synack_flood, rst_injection, fin_injection, sockstress, session_hijack | hping3, scapy |
+
+### Skrypty atakow
+
+Skrypty w `test/attacks/` sa kopiowane do kontenera atakujacego i wykonywane
+przez `docker exec`. Kazdy skrypt generuje okreslony wzorzec ruchu:
+
+| Skrypt | Atak |
+|--------|------|
+| `syn_flood.sh` | SYN flood (hping3) |
+| `syn_scan.sh` | SYN scan (nmap -sS) |
+| `fin_scan.sh` | FIN scan (nmap -sF) |
+| `xmas_scan.sh` | XMAS scan (nmap -sX) |
+| `ack_scan.sh` | ACK scan (nmap -sA) |
+| `ack_flood.sh` | ACK flood (hping3) |
+| `synack_flood.sh` | SYN+ACK reflection (scapy) |
+| `rst_injection.sh` | RST injection (scapy) |
+| `fin_injection.sh` | FIN injection (scapy) |
+| `sockstress.sh` | Sockstress zero-window (scapy) |
+| `session_hijack.sh` | TTL/window/SEQ anomalie (scapy) |
+
+### Rozwiazywanie problemow
+
+- **"Bridge interface not found"** — Docker nie utworzyl jeszcze interfejsu mostowego. Sprawdz, czy kontenery dzialaja: `docker ps`
+- **Brak alertow w logach** — sprawdz, czy tcpwatch ma uprawnienia (`sudo`). Sprawdz `logs/<interface>.log`
+- **Timeout na kontenerach** — Docker moze potrzebowac wiecej czasu na pobranie obrazow. Uruchom recznie: `docker compose -f test/docker-compose.yml up -d`
+- **pytest nie znaleziony** — zainstaluj: `pip install -r test/requirements.txt`
 
 ---
 
