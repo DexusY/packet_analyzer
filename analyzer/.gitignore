@@ -1,0 +1,8 @@
+# /.claude
+
+*.o
+__pycache__
+*.profile
+*.log
+tcpwatch.exe
+rme.md

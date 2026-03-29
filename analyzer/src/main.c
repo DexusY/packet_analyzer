@@ -1,10 +1,9 @@
-#define _DEFAULT_SOURCE
-#define _POSIX_C_SOURCE 200809L
-
 #include "attacker_profile.h"
 #include "capture.h"
 #include "config_parser.h"
 #include "parser.h"
+#include "ring_buffer.h"
+#include "worker_pool.h"
 #include "../modules/detector.h"
 #include "../modules/syn_flood/syn_flood.h"
 #include "../modules/port_scan/port_scan.h"
@@ -105,7 +104,7 @@ static void install_signal_handlers(void)
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = signal_handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESTART;
+    sa.sa_flags = 0;
 
     sigaction(SIGINT,  &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
@@ -152,7 +151,7 @@ static void register_detectors(void)
         { "xmas_scan",      xmas_scan_detector,      1,   20, 5, 0.0f, 600 },
         { "ack_scan",       ack_scan_detector,       1,   20, 5, 0.0f, 600 },
         { "synack_flood",   synack_flood_detector,   1,  200, 1, 0.0f, 300 },
-        { "ack_flood",      ack_flood_detector,      1, 1000, 1, 0.0f, 300 },
+        { "ack_flood",      ack_flood_detector,      1,  200, 1, 0.0f, 300 },
         { "rst_injection",  rst_injection_detector,  1,    5, 3, 0.0f, 600 },
         { "fin_injection",  fin_injection_detector,  1,    5, 3, 0.0f, 600 },
         { "session_hijack", session_hijack_detector, 1,    8,10, 0.0f, 600 },
@@ -176,6 +175,7 @@ typedef struct {
     char interface[16];
     char config_path[256];
     int  verbose;
+    int  workers;
 } config_t;
 
 static void print_usage(const char *prog)
@@ -186,8 +186,9 @@ static void print_usage(const char *prog)
            "  -i, --interface <name>   Network interface to capture on (default: eno1)\n"
            "  -c, --config <path>      Path to thresholds config file\n"
            "  -v, --verbose            Print every TCP segment (not just anomalies)\n"
+           "  -w, --workers <n>        Number of worker threads (default: %d)\n"
            "  -h, --help               Show this message\n",
-           prog);
+           prog, WORKER_DEFAULT_COUNT);
 }
 
 static config_t parse_args(int argc, char *argv[])
@@ -195,17 +196,19 @@ static config_t parse_args(int argc, char *argv[])
     config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     strncpy(cfg.interface, "eno1", sizeof(cfg.interface) - 1);
+    cfg.workers = WORKER_DEFAULT_COUNT;
 
     static const struct option long_opts[] = {
         {"interface", required_argument, NULL, 'i'},
         {"config",    required_argument, NULL, 'c'},
         {"verbose",   no_argument,       NULL, 'v'},
+        {"workers",   required_argument, NULL, 'w'},
         {"help",      no_argument,       NULL, 'h'},
         {NULL,        0,                 NULL,  0 }
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "i:c:vh", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "i:c:vw:h", long_opts, NULL)) != -1) {
         switch (opt) {
             case 'i':
                 strncpy(cfg.interface, optarg, sizeof(cfg.interface) - 1);
@@ -216,6 +219,11 @@ static config_t parse_args(int argc, char *argv[])
                 cfg.config_path[sizeof(cfg.config_path) - 1] = '\0';
                 break;
             case 'v': cfg.verbose = 1; break;
+            case 'w':
+                cfg.workers = atoi(optarg);
+                if (cfg.workers < 1) cfg.workers = 1;
+                if (cfg.workers > 32) cfg.workers = 32;
+                break;
             case 'h': print_usage(argv[0]); exit(EXIT_SUCCESS);
             default:  print_usage(argv[0]); exit(EXIT_FAILURE);
         }
@@ -224,67 +232,19 @@ static config_t parse_args(int argc, char *argv[])
     return cfg;
 }
 
-typedef struct {
-    int     verbose;
-    time_t  last_tick;
-} frame_ctx_t;
+/* ------------------------------------------------------------------ */
+/*  Producer callback — pushes raw frames into the ring buffer        */
+/* ------------------------------------------------------------------ */
 
 static void on_frame(const uint8_t *data, size_t len, void *user)
 {
-    frame_ctx_t *ctx = (frame_ctx_t *)user;
-
-    tcp_segment_t seg;
-    if (parser_parse(data, len, &seg) < 0) return;
-
-    ap_feed_packet(&seg);
-
-#define ALERT_FMT "[ALERT] [%s] [%s] %s  src=%s  dst=%s:%u"
-
-    char src_str[16], dst_str[16];
-
-    for (int i = 0; i < detector_count; i++) {
-        alert_t alert;
-        if (detectors[i].feed(&seg, &alert)) {
-            parser_ip_to_str(alert.src_ip, src_str, sizeof(src_str));
-            parser_ip_to_str(alert.dst_ip, dst_str, sizeof(dst_str));
-
-            const char *lvl = alert_level_str(alert.level);
-
-            printf(ALERT_FMT "\n", lvl, alert.module,
-                   alert.description, src_str, dst_str, alert.dst_port);
-
-            log_write(ALERT_FMT, lvl, alert.module,
-                      alert.description, src_str, dst_str, alert.dst_port);
-
-            ap_record_alert(&alert, &seg);
-        }
-    }
-
-#undef ALERT_FMT
-
-    if (ctx->verbose) {
-        char flags_str[32];
-        parser_ip_to_str(seg.src_ip, src_str, sizeof(src_str));
-        parser_ip_to_str(seg.dst_ip, dst_str, sizeof(dst_str));
-        parser_flags_to_str(seg.flags, flags_str, sizeof(flags_str));
-
-        printf("%s:%u -> %s:%u  [%s]  seq=%u  ack=%u  win=%u  len=%u\n",
-               src_str, seg.src_port,
-               dst_str, seg.dst_port,
-               flags_str,
-               seg.seq_num, seg.ack_num,
-               seg.window_size, seg.payload_len);
-    }
-
-    /* Tick detectors once per second to expire stale state. */
-    time_t now = time(NULL);
-    if (now - ctx->last_tick >= 1) {
-        for (int i = 0; i < detector_count; i++) {
-            detectors[i].tick();
-        }
-        ctx->last_tick = now;
-    }
+    ring_buffer_t *ring = (ring_buffer_t *)user;
+    ring_push(ring, data, len);
 }
+
+/* ------------------------------------------------------------------ */
+/*  main                                                              */
+/* ------------------------------------------------------------------ */
 
 int main(int argc, char *argv[])
 {
@@ -297,9 +257,11 @@ int main(int argc, char *argv[])
     }
 
     printf("[tcpwatch] starting on interface: %s\n", cfg.interface);
+    printf("[tcpwatch] worker threads: %d\n", cfg.workers);
+    printf("[tcpwatch] ring buffer capacity: %d frames\n", RING_CAPACITY);
     printf("[tcpwatch] press Ctrl+C to stop\n");
 
-    log_write("tcpwatch started on interface: %s", cfg.interface);
+    log_write("tcpwatch started on interface: %s  workers=%d", cfg.interface, cfg.workers);
 
     if (cfg.config_path[0] != '\0') {
         if (config_load(cfg.config_path) < 0) {
@@ -312,18 +274,48 @@ int main(int argc, char *argv[])
     ap_init();
     register_detectors();
 
-    capture_t cap;
-    if (capture_init(&cap, cfg.interface) < 0) {
+    /* Initialise the ring buffer shared between producer and consumers. */
+    ring_buffer_t ring;
+    if (ring_init(&ring) < 0) {
+        fprintf(stderr, "[tcpwatch] failed to allocate ring buffer\n");
         return EXIT_FAILURE;
     }
 
-    frame_ctx_t ctx;
-    ctx.verbose   = cfg.verbose;
-    ctx.last_tick = time(NULL);
+    /* Start worker (consumer) threads. */
+    worker_pool_t pool;
+    if (worker_pool_start(&pool, &ring, detectors, detector_count,
+                          cfg.verbose, cfg.workers, g_logfile) < 0) {
+        fprintf(stderr, "[tcpwatch] failed to start worker pool\n");
+        ring_destroy(&ring);
+        return EXIT_FAILURE;
+    }
 
-    capture_loop(&cap, &g_running, on_frame, &ctx);
+    /* Open raw socket and run the capture loop (producer).
+       This blocks until g_running becomes 0 (signal). */
+    capture_t cap;
+    if (capture_init(&cap, cfg.interface) < 0) {
+        ring_shutdown(&ring);
+        worker_pool_stop(&pool);
+        ring_destroy(&ring);
+        return EXIT_FAILURE;
+    }
 
+    capture_loop(&cap, &g_running, on_frame, &ring);
+
+    /* Capture loop exited — begin orderly shutdown. */
     capture_destroy(&cap);
+
+    /* Tell workers there will be no more frames, then wait for them. */
+    ring_shutdown(&ring);
+    worker_pool_stop(&pool);
+
+    if (ring.drops > 0) {
+        printf("[tcpwatch] ring buffer dropped %u frame(s) during capture\n",
+               ring.drops);
+        log_write("ring buffer dropped %u frame(s)", ring.drops);
+    }
+
+    ring_destroy(&ring);
 
     ap_dump_all();
     ap_cleanup();

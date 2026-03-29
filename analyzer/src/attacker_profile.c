@@ -6,6 +6,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netdb.h>
+#include <arpa/inet.h>
 
 /* ------------------------------------------------------------------ */
 /*  Well-known port → service name mapping                            */
@@ -287,6 +291,27 @@ void ap_record_alert(const alert_t *alert, const tcp_segment_t *seg)
 }
 
 /* ------------------------------------------------------------------ */
+/*  Reverse DNS lookup (called at dump time, not on the capture path) */
+/* ------------------------------------------------------------------ */
+
+static void resolve_rdns(attacker_profile_t *p)
+{
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(p->src_ip);
+
+    char host[sizeof(p->rdns)];
+    int rc = getnameinfo((struct sockaddr *)&sa, sizeof(sa),
+                         host, sizeof(host), NULL, 0, NI_NAMEREQD);
+    if (rc == 0) {
+        snprintf(p->rdns, sizeof(p->rdns), "%s", host);
+    } else {
+        snprintf(p->rdns, sizeof(p->rdns), "N/A");
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /*  Dump profiles to disk                                             */
 /* ------------------------------------------------------------------ */
 
@@ -331,6 +356,7 @@ static void dump_one(const attacker_profile_t *p)
 
     fprintf(f, "[IP Information]\n");
     fprintf(f, "  Address        : %s\n", ip_str);
+    fprintf(f, "  Reverse DNS    : %s\n", p->rdns);
     fprintf(f, "  Classification : %s\n", p->ip_class);
     fprintf(f, "\n");
 
@@ -456,6 +482,7 @@ void ap_dump_all(void)
     for (uint32_t i = 0; i < AP_MAX_PROFILES; i++) {
         if (!profiles[i].occupied) continue;
         if (profiles[i].total_alerts == 0) continue;   /* only dump attackers */
+        resolve_rdns(&profiles[i]);
         dump_one(&profiles[i]);
         dumped++;
     }

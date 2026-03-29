@@ -1,86 +1,96 @@
 [
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o src/main.o src/main.c",
     "file": "src/main.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o src/attacker_profile.o src/attacker_profile.c",
     "file": "src/attacker_profile.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o src/parser.o src/parser.c",
     "file": "src/parser.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o src/capture_impl.o src/capture_impl.c",
     "file": "src/capture_impl.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o src/config_parser.o src/config_parser.c",
     "file": "src/config_parser.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
+    "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o src/ring_buffer.o src/ring_buffer.c",
+    "file": "src/ring_buffer.c"
+  },
+  {
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
+    "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o src/worker_pool.o src/worker_pool.c",
+    "file": "src/worker_pool.c"
+  },
+  {
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/detector.o modules/detector.c",
     "file": "modules/detector.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/syn_flood/syn_flood.o modules/syn_flood/syn_flood.c",
     "file": "modules/syn_flood/syn_flood.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/port_scan/port_scan.o modules/port_scan/port_scan.c",
     "file": "modules/port_scan/port_scan.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/fin_scan/fin_scan.o modules/fin_scan/fin_scan.c",
     "file": "modules/fin_scan/fin_scan.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/xmas_scan/xmas_scan.o modules/xmas_scan/xmas_scan.c",
     "file": "modules/xmas_scan/xmas_scan.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/ack_scan/ack_scan.o modules/ack_scan/ack_scan.c",
     "file": "modules/ack_scan/ack_scan.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/synack_flood/synack_flood.o modules/synack_flood/synack_flood.c",
     "file": "modules/synack_flood/synack_flood.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/ack_flood/ack_flood.o modules/ack_flood/ack_flood.c",
     "file": "modules/ack_flood/ack_flood.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/rst_injection/rst_injection.o modules/rst_injection/rst_injection.c",
     "file": "modules/rst_injection/rst_injection.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/fin_injection/fin_injection.o modules/fin_injection/fin_injection.c",
     "file": "modules/fin_injection/fin_injection.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/session_hijack/session_hijack.o modules/session_hijack/session_hijack.c",
     "file": "modules/session_hijack/session_hijack.c"
   },
   {
-    "directory": "/home/yako/vscworkspace/packet_analyzer",
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/sockstress/sockstress.o modules/sockstress/sockstress.c",
     "file": "modules/sockstress/sockstress.c"
   }

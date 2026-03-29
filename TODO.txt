@@ -1,0 +1,17 @@
+CLI 3 key impovements
+
+Database 
+- Docker + dockernet
+- How connect tables with app logic
+- what database will manage 1.config file
+
+Update Readme
+
+Fast API 
+- what requests to database
+- If needed direct request to app code
+- what it generaly suposed to do (/graph?)
+
+Which attacks else can i add with new modules
+
+Adding UDP logic

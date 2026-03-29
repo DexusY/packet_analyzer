@@ -36,6 +36,9 @@ typedef struct {
     /* IP classification */
     char     ip_class[32];       /* "private", "public", "loopback", "reserved" */
 
+    /* Reverse DNS (resolved at dump time to avoid blocking the capture path) */
+    char     rdns[256];
+
     /* Timeline */
     time_t   first_seen;
     time_t   last_seen;
