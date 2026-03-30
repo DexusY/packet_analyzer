@@ -26,6 +26,11 @@
   },
   {
     "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
+    "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -I/usr/include/mysql -c -o src/db_logger.o src/db_logger.c",
+    "file": "src/db_logger.c"
+  },
+  {
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o src/ring_buffer.o src/ring_buffer.c",
     "file": "src/ring_buffer.c"
   },

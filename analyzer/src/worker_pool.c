@@ -1,5 +1,6 @@
 #include "worker_pool.h"
 #include "attacker_profile.h"
+#include "db_logger.h"
 #include "parser.h"
 
 #include <stdarg.h>
@@ -82,6 +83,10 @@ static void *worker_entry(void *arg)
                                  alert.dst_port);
 
                 ap_record_alert(&alert, &seg);
+
+                /* Log to database (best-effort — failure does not
+                   suppress the file log or stdout output). */
+                db_log_alert(&alert, &seg);
             }
         }
 

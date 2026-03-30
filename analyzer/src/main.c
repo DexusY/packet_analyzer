@@ -1,6 +1,7 @@
 #include "attacker_profile.h"
 #include "capture.h"
 #include "config_parser.h"
+#include "db_logger.h"
 #include "parser.h"
 #include "ring_buffer.h"
 #include "worker_pool.h"
@@ -180,6 +181,11 @@ typedef struct {
     int  quiet;
     int  daemonize;
     int  workers;
+    char db_host[128];
+    int  db_port;
+    char db_user[64];
+    char db_pass[128];
+    char db_name[64];
 } config_t;
 
 static void print_usage(const char *prog)
@@ -193,8 +199,24 @@ static void print_usage(const char *prog)
            "  -q, --quiet              Quiet mode (suppress stdout, only write to log)\n"
            "  -d, --daemon             Run as a background daemon\n"
            "  -w, --workers <n>        Number of worker threads (default: %d)\n"
-           "  -h, --help               Show this message\n",
+           "  -h, --help               Show this message\n"
+           "\n"
+           "Database (env vars):\n"
+           "  TCPWATCH_DB_HOST         MySQL host    (default: db)\n"
+           "  TCPWATCH_DB_PORT         MySQL port    (default: 3306)\n"
+           "  TCPWATCH_DB_USER         MySQL user    (default: root)\n"
+           "  TCPWATCH_DB_PASS         MySQL pass    (default: rootpassword)\n"
+           "  TCPWATCH_DB_NAME         MySQL db name (default: tcpwatch_db)\n",
            prog, WORKER_DEFAULT_COUNT);
+}
+
+/* Copy env var into dst (with fallback default).  Always NUL-terminates. */
+static void env_str(char *dst, size_t dst_size, const char *var, const char *def)
+{
+    const char *val = getenv(var);
+    if (!val || val[0] == '\0') val = def;
+    strncpy(dst, val, dst_size - 1);
+    dst[dst_size - 1] = '\0';
 }
 
 static config_t parse_args(int argc, char *argv[])
@@ -203,6 +225,16 @@ static config_t parse_args(int argc, char *argv[])
     memset(&cfg, 0, sizeof(cfg));
     strncpy(cfg.interface, "eno1", sizeof(cfg.interface) - 1);
     cfg.workers = WORKER_DEFAULT_COUNT;
+
+    /* Database defaults from environment (container-friendly). */
+    env_str(cfg.db_host, sizeof(cfg.db_host), "TCPWATCH_DB_HOST", "db");
+    env_str(cfg.db_user, sizeof(cfg.db_user), "TCPWATCH_DB_USER", "root");
+    env_str(cfg.db_pass, sizeof(cfg.db_pass), "TCPWATCH_DB_PASS", "rootpassword");
+    env_str(cfg.db_name, sizeof(cfg.db_name), "TCPWATCH_DB_NAME", "tcpwatch_db");
+    {
+        const char *port_str = getenv("TCPWATCH_DB_PORT");
+        cfg.db_port = (port_str && port_str[0]) ? atoi(port_str) : 3306;
+    }
 
     static const struct option long_opts[] = {
         {"interface", required_argument, NULL, 'i'},
@@ -379,6 +411,32 @@ int main(int argc, char *argv[])
         }
     }
 
+    /* Connect to MySQL (non-fatal — sensor continues with file-only logging). */
+    db_config_t db_cfg = {
+        .host     = cfg.db_host,
+        .port     = (unsigned)cfg.db_port,
+        .user     = cfg.db_user,
+        .password = cfg.db_pass,
+        .database = cfg.db_name,
+    };
+    int db_ok = (db_init(&db_cfg) == 0);
+
+    uint64_t session_id = 0;
+    if (db_ok) {
+        char hostname[64] = {0};
+        gethostname(hostname, sizeof(hostname) - 1);
+        session_id = db_session_start(hostname, cfg.interface, cfg.workers);
+        if (!cfg.quiet)
+            printf("[tcpwatch] database connected, session #%lu\n",
+                   (unsigned long)session_id);
+        log_write("database connected, session #%lu", (unsigned long)session_id);
+    } else {
+        if (!cfg.quiet)
+            fprintf(stderr, "[tcpwatch] warning: database unavailable, "
+                    "logging to files only\n");
+        log_write("warning: database unavailable, logging to files only");
+    }
+
     ap_init();
     register_detectors();
 
@@ -421,7 +479,10 @@ int main(int argc, char *argv[])
     ring_shutdown(&ring);
     worker_pool_stop(&pool);
 
-    if (ring.drops > 0) {
+    /* [M1] Save counters before destroying the ring buffer. */
+    uint64_t saved_drops = (uint64_t)ring.drops;
+
+    if (saved_drops > 0) {
         if (!cfg.quiet)
             printf("[tcpwatch] ring buffer dropped %u frame(s) during capture\n",
                    ring.drops);
@@ -438,6 +499,13 @@ int main(int argc, char *argv[])
     }
 
     config_free();
+
+    /* Finalise the database session and disconnect. */
+    if (db_ok && session_id > 0) {
+        db_session_stop(session_id, 0 /* TODO: wire frame counters */,
+                        saved_drops, 0);
+    }
+    db_close();
 
     log_write("tcpwatch stopped cleanly");
     log_close();
