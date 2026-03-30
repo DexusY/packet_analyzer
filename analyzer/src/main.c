@@ -18,6 +18,7 @@
 #include "../modules/sockstress/sockstress.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -26,6 +27,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #define MAX_DETECTORS 16
 #define LOG_DIR       "logs"
@@ -175,6 +177,8 @@ typedef struct {
     char interface[16];
     char config_path[256];
     int  verbose;
+    int  quiet;
+    int  daemonize;
     int  workers;
 } config_t;
 
@@ -186,6 +190,8 @@ static void print_usage(const char *prog)
            "  -i, --interface <name>   Network interface to capture on (default: eno1)\n"
            "  -c, --config <path>      Path to thresholds config file\n"
            "  -v, --verbose            Print every TCP segment (not just anomalies)\n"
+           "  -q, --quiet              Quiet mode (suppress stdout, only write to log)\n"
+           "  -d, --daemon             Run as a background daemon\n"
            "  -w, --workers <n>        Number of worker threads (default: %d)\n"
            "  -h, --help               Show this message\n",
            prog, WORKER_DEFAULT_COUNT);
@@ -202,13 +208,15 @@ static config_t parse_args(int argc, char *argv[])
         {"interface", required_argument, NULL, 'i'},
         {"config",    required_argument, NULL, 'c'},
         {"verbose",   no_argument,       NULL, 'v'},
+        {"quiet",     no_argument,       NULL, 'q'},
+        {"daemon",    no_argument,       NULL, 'd'},
         {"workers",   required_argument, NULL, 'w'},
         {"help",      no_argument,       NULL, 'h'},
         {NULL,        0,                 NULL,  0 }
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "i:c:vw:h", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "i:c:vqdw:h", long_opts, NULL)) != -1) {
         switch (opt) {
             case 'i':
                 strncpy(cfg.interface, optarg, sizeof(cfg.interface) - 1);
@@ -219,6 +227,8 @@ static config_t parse_args(int argc, char *argv[])
                 cfg.config_path[sizeof(cfg.config_path) - 1] = '\0';
                 break;
             case 'v': cfg.verbose = 1; break;
+            case 'q': cfg.quiet = 1; break;
+            case 'd': cfg.daemonize = 1; break;
             case 'w':
                 cfg.workers = atoi(optarg);
                 if (cfg.workers < 1) cfg.workers = 1;
@@ -230,6 +240,81 @@ static config_t parse_args(int argc, char *argv[])
     }
 
     return cfg;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Daemonization — standard POSIX double-fork approach               */
+/* ------------------------------------------------------------------ */
+
+/*
+ * daemonize() detaches the process from the controlling terminal so it
+ * can run as a background service.
+ *
+ * Steps:
+ *   1. fork()    — parent exits, child continues in background.
+ *   2. setsid()  — create a new session so the child is no longer
+ *                  associated with the original terminal.
+ *   3. fork()    — second fork ensures the daemon cannot reacquire a
+ *                  controlling terminal (it is no longer a session leader).
+ *   4. chdir()   — change to "/" so the daemon does not hold any
+ *                  directory mount busy.
+ *   5. Redirect stdin/stdout/stderr to /dev/null so stray writes do
+ *      not fail and no terminal I/O is attempted.
+ *
+ * Returns 0 on success, -1 on error.
+ */
+static int daemonize_process(void)
+{
+    pid_t pid;
+
+    /* First fork: parent exits, child runs in the background. */
+    pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "tcpwatch: fork failed: %s\n", strerror(errno));
+        return -1;
+    }
+    if (pid > 0)
+        _exit(EXIT_SUCCESS);   /* parent exits immediately */
+
+    /* Create a new session — detach from the controlling terminal. */
+    if (setsid() < 0) {
+        fprintf(stderr, "tcpwatch: setsid failed: %s\n", strerror(errno));
+        return -1;
+    }
+
+    /* Second fork: ensure the daemon can never reacquire a terminal. */
+    pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "tcpwatch: second fork failed: %s\n", strerror(errno));
+        return -1;
+    }
+    if (pid > 0)
+        _exit(EXIT_SUCCESS);   /* intermediate parent exits */
+
+    /* Set restrictive file-creation mask. */
+    umask(0027);
+
+    /* Release any directory we might be holding. */
+    if (chdir("/") < 0) {
+        fprintf(stderr, "tcpwatch: chdir(\"/\") failed: %s\n", strerror(errno));
+        return -1;
+    }
+
+    /* Redirect stdin, stdout, stderr to /dev/null. */
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull < 0) {
+        fprintf(stderr, "tcpwatch: open /dev/null failed: %s\n", strerror(errno));
+        return -1;
+    }
+
+    dup2(devnull, STDIN_FILENO);
+    dup2(devnull, STDOUT_FILENO);
+    dup2(devnull, STDERR_FILENO);
+
+    if (devnull > STDERR_FILENO)
+        close(devnull);
+
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -250,24 +335,47 @@ int main(int argc, char *argv[])
 {
     config_t cfg = parse_args(argc, argv);
 
+    /* -v and -q are mutually exclusive; -q wins if both are set. */
+    if (cfg.quiet)
+        cfg.verbose = 0;
+
+    /* Daemonize early — before opening sockets or spawning threads.
+       After this call stdin/stdout/stderr are /dev/null, so all user-
+       visible output must go through the log file. */
+    if (cfg.daemonize) {
+        if (daemonize_process() < 0) {
+            fprintf(stderr, "[tcpwatch] daemonization failed\n");
+            return EXIT_FAILURE;
+        }
+        cfg.quiet = 1;   /* stdout is /dev/null after daemonizing */
+    }
+
     install_signal_handlers();
 
     if (log_open(cfg.interface) < 0) {
-        fprintf(stderr, "[tcpwatch] warning: logging disabled\n");
+        if (!cfg.quiet)
+            fprintf(stderr, "[tcpwatch] warning: logging disabled\n");
     }
 
-    printf("[tcpwatch] starting on interface: %s\n", cfg.interface);
-    printf("[tcpwatch] worker threads: %d\n", cfg.workers);
-    printf("[tcpwatch] ring buffer capacity: %d frames\n", RING_CAPACITY);
-    printf("[tcpwatch] press Ctrl+C to stop\n");
+    if (!cfg.quiet) {
+        printf("[tcpwatch] starting on interface: %s\n", cfg.interface);
+        printf("[tcpwatch] worker threads: %d\n", cfg.workers);
+        printf("[tcpwatch] ring buffer capacity: %d frames\n", RING_CAPACITY);
+        printf("[tcpwatch] press Ctrl+C to stop\n");
+    }
 
-    log_write("tcpwatch started on interface: %s  workers=%d", cfg.interface, cfg.workers);
+    log_write("tcpwatch started on interface: %s  workers=%d  daemon=%d",
+              cfg.interface, cfg.workers, cfg.daemonize);
 
     if (cfg.config_path[0] != '\0') {
         if (config_load(cfg.config_path) < 0) {
-            fprintf(stderr, "[tcpwatch] warning: could not load config, using defaults\n");
+            if (!cfg.quiet)
+                fprintf(stderr, "[tcpwatch] warning: could not load config, using defaults\n");
+            log_write("warning: could not load config '%s', using defaults",
+                      cfg.config_path);
         } else {
-            printf("[tcpwatch] loaded config: %s\n", cfg.config_path);
+            if (!cfg.quiet)
+                printf("[tcpwatch] loaded config: %s\n", cfg.config_path);
         }
     }
 
@@ -277,7 +385,9 @@ int main(int argc, char *argv[])
     /* Initialise the ring buffer shared between producer and consumers. */
     ring_buffer_t ring;
     if (ring_init(&ring) < 0) {
-        fprintf(stderr, "[tcpwatch] failed to allocate ring buffer\n");
+        log_write("failed to allocate ring buffer");
+        if (!cfg.quiet)
+            fprintf(stderr, "[tcpwatch] failed to allocate ring buffer\n");
         return EXIT_FAILURE;
     }
 
@@ -285,7 +395,9 @@ int main(int argc, char *argv[])
     worker_pool_t pool;
     if (worker_pool_start(&pool, &ring, detectors, detector_count,
                           cfg.verbose, cfg.workers, g_logfile) < 0) {
-        fprintf(stderr, "[tcpwatch] failed to start worker pool\n");
+        log_write("failed to start worker pool");
+        if (!cfg.quiet)
+            fprintf(stderr, "[tcpwatch] failed to start worker pool\n");
         ring_destroy(&ring);
         return EXIT_FAILURE;
     }
@@ -310,8 +422,9 @@ int main(int argc, char *argv[])
     worker_pool_stop(&pool);
 
     if (ring.drops > 0) {
-        printf("[tcpwatch] ring buffer dropped %u frame(s) during capture\n",
-               ring.drops);
+        if (!cfg.quiet)
+            printf("[tcpwatch] ring buffer dropped %u frame(s) during capture\n",
+                   ring.drops);
         log_write("ring buffer dropped %u frame(s)", ring.drops);
     }
 
@@ -329,6 +442,7 @@ int main(int argc, char *argv[])
     log_write("tcpwatch stopped cleanly");
     log_close();
 
-    printf("\n[tcpwatch] stopped cleanly\n");
+    if (!cfg.quiet)
+        printf("\n[tcpwatch] stopped cleanly\n");
     return EXIT_SUCCESS;
 }

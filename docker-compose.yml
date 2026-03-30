@@ -1,0 +1,31 @@
+version: '3.8'
+
+services:
+  db:
+    build: 
+      context: ./database         
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword
+      MYSQL_DATABASE: tcpwatch_db 
+    volumes:
+      - mysql_data:/var/lib/mysql 
+
+  sensor:
+    build: 
+      context: ./analyzer
+    network_mode: "host"
+    depends_on:
+      - db
+
+  # api:
+  #   build: 
+  #     context: ./api
+  #   ports:
+  #     - "8000:8000"
+  #   depends_on:
+  #     - db
+
+volumes:
+  mysql_data:
+
+  # claude --resume 4d961b38-22a2-40be-9988-47e05707e1bc  
