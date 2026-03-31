@@ -42,6 +42,14 @@ typedef struct {
     uint16_t urgent_ptr;
 } __attribute__((packed)) tcp_header_t;
 
+/* UDP header — 8 bytes. */
+typedef struct {
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint16_t length;       /* header + payload */
+    uint16_t checksum;
+} __attribute__((packed)) udp_header_t;
+
 /* TCP flag bitmasks. */
 #define TCP_FIN 0x01
 #define TCP_SYN 0x02
@@ -69,9 +77,26 @@ typedef struct {
     uint16_t       payload_len;
 } tcp_segment_t;
 
+/* Parsed UDP datagram in host byte order. */
+typedef struct {
+    uint32_t src_ip;
+    uint32_t dst_ip;
+
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint8_t  ttl;
+
+    const uint8_t *payload;
+    uint16_t       payload_len;
+} udp_segment_t;
+
 /* Parse a raw Ethernet frame into a tcp_segment_t.
    Returns 0 on success, -1 if the frame is not a valid TCP/IPv4 packet. */
 int parser_parse(const uint8_t *frame, size_t len, tcp_segment_t *out);
+
+/* Parse a raw Ethernet frame into a udp_segment_t.
+   Returns 0 on success, -1 if the frame is not a valid UDP/IPv4 packet. */
+int parser_parse_udp(const uint8_t *frame, size_t len, udp_segment_t *out);
 
 /* Convert a host-order IPv4 address to "a.b.c.d".
    buf must be at least INET_ADDRSTRLEN (16) bytes. */

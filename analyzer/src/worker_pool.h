@@ -14,6 +14,8 @@ typedef struct {
     ring_buffer_t  *ring;
     detector_t     *detectors;
     int             detector_count;
+    udp_detector_t *udp_detectors;
+    int             udp_detector_count;
     int             verbose;
 
     /* Serialises detector feed/tick and attacker-profile updates.
@@ -40,6 +42,7 @@ typedef struct {
 /* Spawn `num_workers` consumer threads.  Returns 0 on success, -1 on error. */
 int  worker_pool_start(worker_pool_t *pool, ring_buffer_t *ring,
                        detector_t *detectors, int detector_count,
+                       udp_detector_t *udp_detectors, int udp_detector_count,
                        int verbose, int num_workers, FILE *logfile);
 
 /* Join all worker threads and destroy synchronisation primitives.

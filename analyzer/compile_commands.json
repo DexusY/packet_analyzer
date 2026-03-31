@@ -98,5 +98,35 @@
     "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
     "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/sockstress/sockstress.o modules/sockstress/sockstress.c",
     "file": "modules/sockstress/sockstress.c"
+  },
+  {
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
+    "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/udp_flood/udp_flood.o modules/udp_flood/udp_flood.c",
+    "file": "modules/udp_flood/udp_flood.c"
+  },
+  {
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
+    "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/udp_port_scan/udp_port_scan.o modules/udp_port_scan/udp_port_scan.c",
+    "file": "modules/udp_port_scan/udp_port_scan.c"
+  },
+  {
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
+    "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/dns_amplification/dns_amplification.o modules/dns_amplification/dns_amplification.c",
+    "file": "modules/dns_amplification/dns_amplification.c"
+  },
+  {
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
+    "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/ntp_amplification/ntp_amplification.o modules/ntp_amplification/ntp_amplification.c",
+    "file": "modules/ntp_amplification/ntp_amplification.c"
+  },
+  {
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
+    "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/ssdp_reflection/ssdp_reflection.o modules/ssdp_reflection/ssdp_reflection.c",
+    "file": "modules/ssdp_reflection/ssdp_reflection.c"
+  },
+  {
+    "directory": "/home/yako/vscworkspace/packet_analyzer/analyzer",
+    "command": "gcc -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -O2 -c -o modules/memcached_amplification/memcached_amplification.o modules/memcached_amplification/memcached_amplification.c",
+    "file": "modules/memcached_amplification/memcached_amplification.c"
   }
 ]

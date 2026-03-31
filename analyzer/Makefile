@@ -16,7 +16,13 @@ SRCS     := src/main.c src/parser.c src/capture_impl.c src/attacker_profile.c \
             modules/rst_injection/rst_injection.c \
             modules/fin_injection/fin_injection.c \
             modules/session_hijack/session_hijack.c \
-            modules/sockstress/sockstress.c
+            modules/sockstress/sockstress.c \
+            modules/udp_flood/udp_flood.c \
+            modules/udp_port_scan/udp_port_scan.c \
+            modules/dns_amplification/dns_amplification.c \
+            modules/ntp_amplification/ntp_amplification.c \
+            modules/ssdp_reflection/ssdp_reflection.c \
+            modules/memcached_amplification/memcached_amplification.c
 OBJS     := $(SRCS:.c=.o)
 
 .PHONY: all clean

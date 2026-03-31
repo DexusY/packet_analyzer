@@ -17,6 +17,12 @@
 #include "../modules/fin_injection/fin_injection.h"
 #include "../modules/session_hijack/session_hijack.h"
 #include "../modules/sockstress/sockstress.h"
+#include "../modules/udp_flood/udp_flood.h"
+#include "../modules/udp_port_scan/udp_port_scan.h"
+#include "../modules/dns_amplification/dns_amplification.h"
+#include "../modules/ntp_amplification/ntp_amplification.h"
+#include "../modules/ssdp_reflection/ssdp_reflection.h"
+#include "../modules/memcached_amplification/memcached_amplification.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -30,7 +36,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_DETECTORS 16
+#define MAX_DETECTORS     16
+#define MAX_UDP_DETECTORS  8
 #define LOG_DIR       "logs"
 
 static volatile sig_atomic_t g_running = 1;
@@ -114,8 +121,10 @@ static void install_signal_handlers(void)
 }
 
 /* All detection modules registered here. */
-static detector_t detectors[MAX_DETECTORS];
-static int        detector_count = 0;
+static detector_t     detectors[MAX_DETECTORS];
+static int            detector_count = 0;
+static udp_detector_t udp_detectors[MAX_UDP_DETECTORS];
+static int            udp_detector_count = 0;
 
 /* Helper: set hardcoded defaults, then overlay values from config file. */
 static detector_config_t make_config(const char *name,
@@ -171,6 +180,36 @@ static void register_detectors(void)
         detectors[detector_count] = defs[i].ctor();
         detectors[detector_count].init(&cfg);
         detector_count++;
+    }
+
+    /* UDP detection modules. */
+    struct {
+        const char *name;
+        udp_detector_t (*ctor)(void);
+        int      enabled;
+        uint32_t threshold;
+        uint32_t window_seconds;
+        float    completion_ratio;
+        uint32_t ban_duration;
+    } udp_defs[] = {
+        { "udp_flood",                udp_flood_detector,                1, 500, 1, 0.0f, 300 },
+        { "udp_port_scan",            udp_port_scan_detector,            1,  20, 5, 0.0f, 600 },
+        { "dns_amplification",        dns_amplification_detector,        1, 100, 1, 0.0f, 300 },
+        { "ntp_amplification",        ntp_amplification_detector,        1, 100, 1, 0.0f, 300 },
+        { "ssdp_reflection",          ssdp_reflection_detector,          1, 100, 1, 0.0f, 300 },
+        { "memcached_amplification",  memcached_amplification_detector,  1,  50, 1, 0.0f, 300 },
+    };
+
+    int udp_count = (int)(sizeof(udp_defs) / sizeof(udp_defs[0]));
+    for (int i = 0; i < udp_count && udp_detector_count < MAX_UDP_DETECTORS; i++) {
+        detector_config_t cfg = make_config(
+            udp_defs[i].name, udp_defs[i].enabled, udp_defs[i].threshold,
+            udp_defs[i].window_seconds, udp_defs[i].completion_ratio,
+            udp_defs[i].ban_duration);
+
+        udp_detectors[udp_detector_count] = udp_defs[i].ctor();
+        udp_detectors[udp_detector_count].init(&cfg);
+        udp_detector_count++;
     }
 }
 
@@ -452,6 +491,7 @@ int main(int argc, char *argv[])
     /* Start worker (consumer) threads. */
     worker_pool_t pool;
     if (worker_pool_start(&pool, &ring, detectors, detector_count,
+                          udp_detectors, udp_detector_count,
                           cfg.verbose, cfg.workers, g_logfile) < 0) {
         log_write("failed to start worker pool");
         if (!cfg.quiet)
@@ -496,6 +536,9 @@ int main(int argc, char *argv[])
 
     for (int i = 0; i < detector_count; i++) {
         detectors[i].cleanup();
+    }
+    for (int i = 0; i < udp_detector_count; i++) {
+        udp_detectors[i].cleanup();
     }
 
     config_free();

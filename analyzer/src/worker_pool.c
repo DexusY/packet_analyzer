@@ -44,6 +44,46 @@ static void worker_log_write(worker_ctx_t *ctx, const char *fmt, ...)
 
 #define ALERT_FMT "[ALERT] [%s] [%s] %s  src=%s  dst=%s:%u"
 
+/* Process a parsed UDP datagram through all UDP detectors. */
+static void process_udp(worker_ctx_t *ctx, const udp_segment_t *useg)
+{
+    /* Build a compatibility shim for attacker_profile and db_logger
+       which expect tcp_segment_t.  Only IP/port/TTL fields are used. */
+    tcp_segment_t compat;
+    memset(&compat, 0, sizeof(compat));
+    compat.src_ip   = useg->src_ip;
+    compat.dst_ip   = useg->dst_ip;
+    compat.src_port = useg->src_port;
+    compat.dst_port = useg->dst_port;
+    compat.ttl      = useg->ttl;
+
+    ap_feed_packet(&compat);
+
+    char src_str[16], dst_str[16];
+
+    for (int i = 0; i < ctx->udp_detector_count; i++) {
+        alert_t alert;
+        if (ctx->udp_detectors[i].feed(useg, &alert)) {
+            parser_ip_to_str(alert.src_ip, src_str, sizeof(src_str));
+            parser_ip_to_str(alert.dst_ip, dst_str, sizeof(dst_str));
+
+            const char *lvl = alert_level_str(alert.level);
+
+            flockfile(stdout);
+            printf(ALERT_FMT "\n", lvl, alert.module,
+                   alert.description, src_str, dst_str, alert.dst_port);
+            funlockfile(stdout);
+
+            worker_log_write(ctx, ALERT_FMT, lvl, alert.module,
+                             alert.description, src_str, dst_str,
+                             alert.dst_port);
+
+            ap_record_alert(&alert, &compat);
+            db_log_alert(&alert, &compat);
+        }
+    }
+}
+
 static void *worker_entry(void *arg)
 {
     worker_ctx_t *ctx = (worker_ctx_t *)arg;
@@ -53,41 +93,48 @@ static void *worker_entry(void *arg)
         size_t len = ring_pop(ctx->ring, frame, sizeof(frame));
         if (len == 0) break;   /* shutdown */
 
-        /* Parse — stateless, safe to run concurrently. */
+        /* Parse — stateless, safe to run concurrently.
+           Try TCP first, then UDP. */
         tcp_segment_t seg;
-        if (parser_parse(frame, len, &seg) < 0) continue;
+        udp_segment_t useg;
+        int is_tcp = (parser_parse(frame, len, &seg) == 0);
+        int is_udp = 0;
+        if (!is_tcp)
+            is_udp = (parser_parse_udp(frame, len, &useg) == 0);
+
+        if (!is_tcp && !is_udp) continue;
 
         /* Everything below touches shared state — serialise. */
         pthread_mutex_lock(&ctx->process_lock);
 
-        ap_feed_packet(&seg);
+        if (is_tcp) {
+            ap_feed_packet(&seg);
 
-        char src_str[16], dst_str[16];
+            char src_str[16], dst_str[16];
 
-        for (int i = 0; i < ctx->detector_count; i++) {
-            alert_t alert;
-            if (ctx->detectors[i].feed(&seg, &alert)) {
-                parser_ip_to_str(alert.src_ip, src_str, sizeof(src_str));
-                parser_ip_to_str(alert.dst_ip, dst_str, sizeof(dst_str));
+            for (int i = 0; i < ctx->detector_count; i++) {
+                alert_t alert;
+                if (ctx->detectors[i].feed(&seg, &alert)) {
+                    parser_ip_to_str(alert.src_ip, src_str, sizeof(src_str));
+                    parser_ip_to_str(alert.dst_ip, dst_str, sizeof(dst_str));
 
-                const char *lvl = alert_level_str(alert.level);
+                    const char *lvl = alert_level_str(alert.level);
 
-                /* stdout is thread-safe on glibc but we want whole lines. */
-                flockfile(stdout);
-                printf(ALERT_FMT "\n", lvl, alert.module,
-                       alert.description, src_str, dst_str, alert.dst_port);
-                funlockfile(stdout);
+                    flockfile(stdout);
+                    printf(ALERT_FMT "\n", lvl, alert.module,
+                           alert.description, src_str, dst_str, alert.dst_port);
+                    funlockfile(stdout);
 
-                worker_log_write(ctx, ALERT_FMT, lvl, alert.module,
-                                 alert.description, src_str, dst_str,
-                                 alert.dst_port);
+                    worker_log_write(ctx, ALERT_FMT, lvl, alert.module,
+                                     alert.description, src_str, dst_str,
+                                     alert.dst_port);
 
-                ap_record_alert(&alert, &seg);
-
-                /* Log to database (best-effort — failure does not
-                   suppress the file log or stdout output). */
-                db_log_alert(&alert, &seg);
+                    ap_record_alert(&alert, &seg);
+                    db_log_alert(&alert, &seg);
+                }
             }
+        } else {
+            process_udp(ctx, &useg);
         }
 
         /* Tick detectors once per second (whichever worker gets here first). */
@@ -96,26 +143,42 @@ static void *worker_entry(void *arg)
             for (int i = 0; i < ctx->detector_count; i++) {
                 ctx->detectors[i].tick();
             }
+            for (int i = 0; i < ctx->udp_detector_count; i++) {
+                ctx->udp_detectors[i].tick();
+            }
             ctx->last_tick = now;
         }
 
         pthread_mutex_unlock(&ctx->process_lock);
 
-        /* Verbose output reads only the stack-local seg — no lock needed. */
+        /* Verbose output reads only stack-local data — no lock needed. */
         if (ctx->verbose) {
-            char v_src[16], v_dst[16], flags_str[32];
-            parser_ip_to_str(seg.src_ip, v_src, sizeof(v_src));
-            parser_ip_to_str(seg.dst_ip, v_dst, sizeof(v_dst));
-            parser_flags_to_str(seg.flags, flags_str, sizeof(flags_str));
+            if (is_tcp) {
+                char v_src[16], v_dst[16], flags_str[32];
+                parser_ip_to_str(seg.src_ip, v_src, sizeof(v_src));
+                parser_ip_to_str(seg.dst_ip, v_dst, sizeof(v_dst));
+                parser_flags_to_str(seg.flags, flags_str, sizeof(flags_str));
 
-            flockfile(stdout);
-            printf("%s:%u -> %s:%u  [%s]  seq=%u  ack=%u  win=%u  len=%u\n",
-                   v_src, seg.src_port,
-                   v_dst, seg.dst_port,
-                   flags_str,
-                   seg.seq_num, seg.ack_num,
-                   seg.window_size, seg.payload_len);
-            funlockfile(stdout);
+                flockfile(stdout);
+                printf("%s:%u -> %s:%u  [%s]  seq=%u  ack=%u  win=%u  len=%u\n",
+                       v_src, seg.src_port,
+                       v_dst, seg.dst_port,
+                       flags_str,
+                       seg.seq_num, seg.ack_num,
+                       seg.window_size, seg.payload_len);
+                funlockfile(stdout);
+            } else {
+                char v_src[16], v_dst[16];
+                parser_ip_to_str(useg.src_ip, v_src, sizeof(v_src));
+                parser_ip_to_str(useg.dst_ip, v_dst, sizeof(v_dst));
+
+                flockfile(stdout);
+                printf("%s:%u -> %s:%u  [UDP]  len=%u\n",
+                       v_src, useg.src_port,
+                       v_dst, useg.dst_port,
+                       useg.payload_len);
+                funlockfile(stdout);
+            }
         }
     }
 
@@ -130,16 +193,19 @@ static void *worker_entry(void *arg)
 
 int worker_pool_start(worker_pool_t *pool, ring_buffer_t *ring,
                       detector_t *detectors, int detector_count,
+                      udp_detector_t *udp_detectors, int udp_detector_count,
                       int verbose, int num_workers, FILE *logfile)
 {
     if (!pool || !ring || num_workers < 1) return -1;
 
     memset(pool, 0, sizeof(*pool));
 
-    pool->ctx.ring           = ring;
-    pool->ctx.detectors      = detectors;
-    pool->ctx.detector_count = detector_count;
-    pool->ctx.verbose        = verbose;
+    pool->ctx.ring               = ring;
+    pool->ctx.detectors          = detectors;
+    pool->ctx.detector_count     = detector_count;
+    pool->ctx.udp_detectors      = udp_detectors;
+    pool->ctx.udp_detector_count = udp_detector_count;
+    pool->ctx.verbose            = verbose;
     pool->ctx.last_tick      = time(NULL);
     pool->ctx.logfile        = logfile;
 

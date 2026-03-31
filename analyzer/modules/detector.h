@@ -31,7 +31,7 @@ typedef struct {
     uint32_t ban_duration;      /* seconds, 0 = alert only */
 } detector_config_t;
 
-/* Interface every detection module must implement.
+/* Interface every TCP detection module must implement.
    main.c holds an array of these and calls feed() for every TCP segment. */
 typedef struct {
     const char *name;
@@ -41,5 +41,16 @@ typedef struct {
     void  (*reset)(void);
     void  (*cleanup)(void);
 } detector_t;
+
+/* Interface every UDP detection module must implement.
+   main.c holds a separate array and calls feed() for every UDP datagram. */
+typedef struct {
+    const char *name;
+    int   (*init)(const detector_config_t *cfg);
+    int   (*feed)(const udp_segment_t *seg, alert_t *out);  /* 0 = no alert, 1 = alert written */
+    void  (*tick)(void);
+    void  (*reset)(void);
+    void  (*cleanup)(void);
+} udp_detector_t;
 
 #endif /* TCPWATCH_DETECTOR_H */

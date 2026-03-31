@@ -1,13 +1,5 @@
-Update Readme
 
-Fast API 
-- what requests to database
-- If needed direct request to app code
-- what it generaly suposed to do (/graph?)
 
-Which attacks else can i add with new modules
-
-Adding UDP logic
 
   1. Database Schema (database/init.sql) - Fixed & Extended                                                                                                                                                                                                                                                                     
                                                            
@@ -86,4 +78,50 @@ Adding UDP logic
   D. Partitioning attack_events — For production with high alert volume, partition by RANGE on created_at (monthly). This gives you:                                                                                                                                                                                            
   - Fast range queries for the dashboard (WHERE created_at BETWEEN ...)                                                                                                                                                                                                                                                         
   - Easy data retention (just ALTER TABLE DROP PARTITION)                                                                                                                                                                                                                                                                       
-  - Parallel query execution across partitions                                                                                                                                                                                                                                                                                
+  - Parallel query execution across partitions       
+
+
+
+
+  Core Infrastructure
+
+  - parser.h — Added udp_header_t (8-byte packed struct), udp_segment_t (parsed datagram in host order), and parser_parse_udp() declaration
+  - parser.c — Implemented parser_parse_udp() with proper UDP length validation to avoid Ethernet padding inflation (caught by code review)
+  - detector.h — Added udp_detector_t interface (mirrors detector_t but takes udp_segment_t*)
+
+  6 New UDP Detector Modules
+
+  ┌─────────────────────────┬──────────────────────────────────┬─────────────────┬──────────────────────────────────────────────────────────────┐
+  │         Module          │               Dir                │       Key       │                       Detection Logic                        │
+  ├─────────────────────────┼──────────────────────────────────┼─────────────────┼──────────────────────────────────────────────────────────────┤
+  │ udp_flood               │ modules/udp_flood/               │ dst_ip:dst_port │ >= 500 UDP packets to same endpoint in 1s                    │
+  ├─────────────────────────┼──────────────────────────────────┼─────────────────┼──────────────────────────────────────────────────────────────┤
+  │ udp_port_scan           │ modules/udp_port_scan/           │ src_ip          │ >= 20 unique dst ports (65536-bit bitset) in 5s              │
+  ├─────────────────────────┼──────────────────────────────────┼─────────────────┼──────────────────────────────────────────────────────────────┤
+  │ dns_amplification       │ modules/dns_amplification/       │ dst_ip          │ >= 100 DNS responses (src:53, payload >= 64B) in 1s          │
+  ├─────────────────────────┼──────────────────────────────────┼─────────────────┼──────────────────────────────────────────────────────────────┤
+  │ ntp_amplification       │ modules/ntp_amplification/       │ dst_ip          │ >= 100 NTP responses (src:123, payload >= 100B) in 1s        │
+  ├─────────────────────────┼──────────────────────────────────┼─────────────────┼──────────────────────────────────────────────────────────────┤
+  │ ssdp_reflection         │ modules/ssdp_reflection/         │ dst_ip          │ >= 100 SSDP responses (src:1900, payload >= 100B) in 1s      │
+  ├─────────────────────────┼──────────────────────────────────┼─────────────────┼──────────────────────────────────────────────────────────────┤
+  │ memcached_amplification │ modules/memcached_amplification/ │ dst_ip          │ >= 50 memcached responses (src:11211, payload >= 100B) in 1s │
+  └─────────────────────────┴──────────────────────────────────┴─────────────────┴──────────────────────────────────────────────────────────────┘
+
+  Pipeline Integration
+
+  - worker_pool.h/c — Extended context to hold udp_detector_t array; worker tries TCP parse first, then UDP; UDP packets fed through UDP detectors with a tcp_segment_t compatibility shim for profiling/logging; verbose mode prints [UDP] for UDP packets
+  - main.c — Includes all 6 UDP headers, registers UDP detectors with configurable thresholds, cleanup loop covers UDP detectors
+
+  Build System
+
+  - Makefile — Added all 6 .c files to SRCS
+  - compile_commands.json — Added 6 IntelliSense entries
+
+  Tests
+
+  - test/automated/test_udp_detectors.py — 6 pytest integration test classes
+  - test/manual/attacks/ — 6 attack simulation scripts (hping3 for flood, nmap for scan, scapy for amplification attacks)
+
+  Code Review Fix
+
+  - Fixed parser_parse_udp() to use the UDP header's length field when computing payload size, preventing Ethernet padding bytes from inflating payload_len (which would cause false positives in amplification detectors).                                                                                                                                                                                                                                                                  

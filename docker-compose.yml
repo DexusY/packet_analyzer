@@ -21,6 +21,9 @@ services:
     build:
       context: ./analyzer
     network_mode: "host"
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
     depends_on:
       db:
         condition: service_healthy
