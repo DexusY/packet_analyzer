@@ -47,8 +47,10 @@
 #define WEIGHT_SEQ_FAR_AHEAD 3
 
 /* Thresholds for "shift" detection */
-#define TTL_SHIFT_MAX        3   /* hops — normal jitter is 0-1 */
-#define WIN_SHIFT_RATIO      4   /* window changed by 4x or more */
+#define TTL_SHIFT_MAX       10   /* hops — CDN/anycast routing can legitimately
+                                    shift TTL by 4-10 hops between edge nodes;
+                                    real hijackers are 15+ hops away */
+#define WIN_SHIFT_RATIO      4   /* window shrank to 1/4 of established baseline */
 #define SEQ_FAR_AHEAD   200000   /* bytes — well beyond a normal burst */
 
 typedef struct {
@@ -209,18 +211,22 @@ static int sh_feed(const tcp_segment_t *seg, alert_t *out)
         e->anomaly_count++;
     }
 
-    /* 2. Window size shift */
+    /* 2. Window size shift — only flag unexpected shrinkage.
+     * TCP slow-start and receiver-side window scaling legitimately cause
+     * the advertised window to GROW throughout a connection; flagging growth
+     * produces false alarms on any large download (CDN, apt, etc.).
+     * An attacker injecting packets with a fresh TCP stack will typically
+     * advertise a MUCH SMALLER window than the established baseline. */
     if (e->base_window > 0 && seg->window_size > 0) {
-        uint16_t lo = (e->base_window < seg->window_size) ? e->base_window : seg->window_size;
-        uint16_t hi = (e->base_window > seg->window_size) ? e->base_window : seg->window_size;
-        if (hi / lo >= WIN_SHIFT_RATIO) {
+        if (seg->window_size < e->base_window / WIN_SHIFT_RATIO) {
             e->suspicion += WEIGHT_WIN_SHIFT;
             e->win_shifts++;
             e->anomaly_count++;
-            /* Update baseline to avoid re-firing on every packet if
-               legitimate window scaling occurred. */
-            e->base_window = seg->window_size;
         }
+        /* Track the high-water mark so future growth is not re-evaluated
+           against a stale smaller value. */
+        if (seg->window_size > e->base_window)
+            e->base_window = seg->window_size;
     }
 
     /* 3. Sequence number anomalies */

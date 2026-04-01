@@ -53,6 +53,22 @@ int db_log_alert(const alert_t *alert, const tcp_segment_t *seg);
    even if db_init() was never called or failed. */
 void db_close(void);
 
+/*
+ * Load per-detector threshold config from the attack_config table.
+ *
+ * Looks up module_name in the in-process attack_type cache, then queries
+ * attack_config for a matching row and overwrites *out with the DB values.
+ *
+ * Return values:
+ *   1  — row found, *out updated  (DB overrides file/default)
+ *   0  — no row for this module   (file/default values stay unchanged)
+ *  -1  — DB error or not connected (file/default values stay unchanged)
+ *
+ * Called from make_config() in main.c as the final (highest-priority) overlay
+ * after compiled-in defaults and .conf file values have been applied.
+ */
+int db_load_config(const char *module_name, detector_config_t *out);
+
 /* Returns 1 if the database connection is alive, 0 otherwise. */
 int db_is_connected(void);
 

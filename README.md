@@ -1,12 +1,13 @@
 <p align="center">
   <strong>tcpwatch</strong><br>
-  <em>Real-time TCP intrusion detection system written in C99</em>
+  <em>Real-time network intrusion detection system written in C99</em>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/language-C99-blue?style=flat-square" alt="C99">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey?style=flat-square" alt="Linux">
-  <img src="https://img.shields.io/badge/detectors-11-orange?style=flat-square" alt="11 detectors">
+  <img src="https://img.shields.io/badge/TCP_detectors-11-orange?style=flat-square" alt="11 TCP detectors">
+  <img src="https://img.shields.io/badge/UDP_detectors-6-orange?style=flat-square" alt="6 UDP detectors">
   <img src="https://img.shields.io/badge/dependencies-none-green?style=flat-square" alt="no deps">
 </p>
 
@@ -15,355 +16,391 @@
 ## Table of contents
 
 - [What is tcpwatch](#what-is-tcpwatch)
+- [Architecture](#architecture)
 - [Quick start](#quick-start)
-- [Docker](#-docker)
-- [Detection threshold configuration](#-detection-threshold-configuration)
-- [Frame parsing: Ethernet - IP - TCP](#-frame-parsing-ethernet--ip--tcp)
-- [Architecture overview](#-architecture-overview)
-- [Support modules](#-support-modules)
-- [Attack detection modules](#-attack-detection-modules)
-  - [SYN Flood](#1-syn-flood)
-  - [Port Scan](#2-port-scan)
-  - [FIN Scan](#3-fin-scan)
-  - [XMAS Scan](#4-xmas-scan)
-  - [ACK Scan](#5-ack-scan)
-  - [SYN-ACK Flood](#6-syn-ack-flood)
-  - [ACK Flood](#7-ack-flood)
-  - [RST Injection](#8-rst-injection)
-  - [FIN Injection](#9-fin-injection)
-  - [Session Hijack](#10-session-hijack)
-  - [Sockstress](#11-sockstress)
-- [Directory structure](#-directory-structure)
-- [Logs and attacker profiles](#-logs-and-attacker-profiles)
-- [Penetration tests](#-penetration-tests)
+- [Detection threshold configuration](#detection-threshold-configuration)
+- [Database](#database)
+- [Frame parsing: Ethernet → IP → TCP/UDP](#frame-parsing-ethernet--ip--tcpudp)
+- [Support modules](#support-modules)
+- [TCP detection modules](#tcp-detection-modules)
+- [UDP detection modules](#udp-detection-modules)
+- [Directory structure](#directory-structure)
+- [Logs and attacker profiles](#logs-and-attacker-profiles)
+- [Testing](#testing)
+- [Future improvements](#future-improvements)
 
 ---
 
 ## What is tcpwatch
 
 `tcpwatch` is a terminal-based IDS (Intrusion Detection System).
-It captures raw Ethernet frames from a network interface, parses them
-all the way down to the TCP layer, and then runs every segment through
-**11 detection modules** that look for known attack patterns.
+It captures raw Ethernet frames directly from a network interface, parses them
+down to the TCP and UDP layers, and runs every packet through **17 detection
+modules** (11 TCP, 6 UDP) that identify known attack patterns.
 
-All protocol parsing (Ethernet, IPv4, TCP) is written from scratch — no
-external libraries.
+All protocol parsing (Ethernet, IPv4, TCP, UDP) is written from scratch — no
+external libraries are used for packet handling.
 
-The capture and processing pipeline is **multithreaded**: one dedicated
-producer thread reads frames from the network card and places them into a
-lock-free ring buffer, while a configurable pool of worker threads picks
-them up, parses them, and feeds them through every detector and the
-attacker profiler. This keeps the capture path fast even under heavy
-detection load.
+The capture and processing pipeline is **multithreaded**: one dedicated producer
+thread reads frames from the NIC and places them into a lock-free ring buffer,
+while a configurable pool of worker threads parses and analyses them in parallel.
+Alert events are persisted to a MySQL database for later querying and dashboarding.
+
+---
+
+## Architecture
+
+### System overview
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                     Host machine                        │
+│                                                         │
+│  ┌──────────────────────────────────────────────────┐   │
+│  │           tcpwatch  (native binary)              │   │
+│  │                                                  │   │
+│  │   AF_PACKET raw socket (promiscuous mode)        │   │
+│  │          ↓                                       │   │
+│  │   ring buffer  →  worker threads                 │   │
+│  │          ↓              ↓                        │   │
+│  │   parser  ──→  11 TCP detectors                  │   │
+│  │                6  UDP detectors                  │   │
+│  │                attacker profiler                 │   │
+│  │          ↓                                       │   │
+│  │   logs/  (file)    ──→   MySQL  ──────────────┐  │   │
+│  └──────────────────────────────────────────────-─┘  │   │
+│                                                  │    │   │
+│  ┌───────────────────────────────────────────────┘    │   │
+│  │           Docker                                   │   │
+│  │   ┌─────────────────────┐                          │   │
+│  │   │  mysql:8.0          │                          │   │
+│  │   │  port 127.0.0.1:    │                          │   │
+│  │   │       3306:3306     │ ◄────────────────────────┘   │
+│  │   │  volume: mysql_data │                              │
+│  │   └─────────────────────┘                              │
+│  └─────────────────────────────────────────────────────   │
+└─────────────────────────────────────────────────────────┘
+```
+
+### Why tcpwatch runs natively on the host
+
+tcpwatch opens an `AF_PACKET` raw socket in promiscuous mode to capture every
+Ethernet frame that passes through the NIC:
+
+```c
+socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+```
+
+`AF_PACKET` is scoped to the **network namespace** of the process. A Docker
+container runs in its own isolated network namespace, so a containerised sensor
+would only see traffic on the container's virtual `eth0`, not the real physical
+interface. Running the sensor natively is the only way to observe actual host
+traffic.
+
+The sensor therefore runs as a compiled binary directly on the host machine and
+requires `CAP_NET_RAW` (or root) to open the raw socket.
+
+### Why the database runs in Docker
+
+MySQL has no such requirement — it simply listens on a TCP port. Docker is a
+clean way to run it without installing MySQL system-wide. The container port is
+bound to `127.0.0.1:3306` only, so it is not reachable from the network.
+
+The sensor connects with `libmysqlclient` using credentials passed via
+environment variables. If the database is unavailable, the sensor degrades
+gracefully and continues writing to flat log files only.
+
+### Internal pipeline
+
+```
+main()
+  ├── parse_args()              CLI flags: -i, -c, -v, -w, -d
+  ├── install_signal_handlers() SIGINT/SIGTERM → g_running = 0
+  ├── log_open()                open logs/<interface>.log
+  ├── config_load()             load thresholds from .conf file (optional)
+  ├── db_init()                 connect to MySQL (non-fatal if unreachable)
+  ├── ap_init()                 initialize attacker profiler
+  ├── register_detectors()      register all 17 detection modules
+  │     └── make_config()       for each module, apply three-layer config:
+  │           1. compiled-in defaults
+  │           2. .conf file values    (config_get — if -c was given)
+  │           3. attack_config table  (db_load_config — if DB row exists)
+  ├── ring_init()               allocate ring buffer (1024 × 64 KB slots)
+  ├── worker_pool_start()       spawn N worker threads
+  ├── capture_init()            open AF_PACKET raw socket, enable promisc
+  │
+  ├── capture_loop()  ◄──────── PRODUCER (main thread)
+  │       │
+  │       │   recvfrom() → raw Ethernet frame
+  │       └── ring_push()       copy into ring buffer (drop if full)
+  │
+  │                    RING BUFFER (mutex + condvar)
+  │                             │
+  │              ┌──────────────┼──────────────┐
+  │           Worker 1       Worker 2       Worker N   (CONSUMERS)
+  │              │
+  │              ├── ring_pop()             block until frame available
+  │              ├── parser_parse()         Ethernet→IP→TCP  (stateless, no lock)
+  │              ├── parser_parse_udp()     Ethernet→IP→UDP  (stateless, no lock)
+  │              └── [process_lock]
+  │                    ├── ap_feed_packet() update attacker profile
+  │                    ├── detector.feed()  run each TCP detector
+  │                    ├── udp_detector.feed() run each UDP detector
+  │                    │     └── alert? → log file + db_log_alert()
+  │                    └── tick()           expire stale hash entries (1s)
+  │
+  ├── capture_destroy()         close socket, disable promisc
+  ├── ring_shutdown() + worker_pool_stop()
+  ├── ap_dump_all()             write logs/ip/*.profile
+  ├── db_session_stop()         record session end in MySQL
+  └── exit
+```
+
+### Key design principles
+
+- **Producer never blocks.** If the ring buffer is full a frame is dropped and a
+  counter is incremented. The capture thread stays at wire speed.
+- **Parsing is parallel.** `parser_parse()` / `parser_parse_udp()` are stateless;
+  all workers parse frames concurrently.
+- **Detection is serialized.** Detectors share static hash tables so a single
+  `process_lock` serializes `feed()` and `tick()` calls. Throughput gains come
+  from decoupling capture from processing and from parallel parsing.
+- **`main.c` knows nothing about specific attacks.** It only iterates over a
+  `detector_t[]` array. Adding a new attack type = new directory in `modules/` +
+  one registration line.
+- **Database is best-effort.** If `db_init()` fails, the sensor logs to files and
+  continues. `db_log_alert()` is called after the file write so a DB timeout never
+  delays detection.
 
 ---
 
 ## Quick start
 
+### Prerequisites
+
 ```bash
-# Build
+# Debian / Ubuntu
+sudo apt install gcc make libmysqlclient-dev docker.io docker-compose-plugin
+```
+
+### Build
+
+```bash
+cd analyzer
 make
+```
 
-# Run (requires root or CAP_NET_RAW)
-sudo ./tcpwatch -i eno1
+### Start the database container
 
-# Run with a threshold config file
-sudo ./tcpwatch -i eno1 -c conf/thresholds.conf
+```bash
+# From the analyzer directory
+make db-start       # starts MySQL container, waits until healthy
 
-# Verbose mode — prints every TCP packet, not just alerts
-sudo ./tcpwatch -i eno1 -v
+# Or directly from the repo root
+docker compose up -d --wait db
+```
 
-# Set number of worker threads (default: 4)
-sudo ./tcpwatch -i eno1 -w 8
+### Run tcpwatch
 
-# Help
-./tcpwatch --help
+```bash
+# Build, start DB if needed, then run (default interface: eno1)
+make run
+
+# Override the interface
+make run IFACE=wlan0
+
+# Or manually with custom options
+sudo ./tcpwatch -i eno1 -c conf/thresholds.conf -w 8
+```
+
+### Stop
+
+```bash
+# Stop tcpwatch: Ctrl+C  (writes attacker profiles before exiting)
+
+# Stop the database container (data volume is preserved)
+make db-stop
 ```
 
 ### CLI options
 
-| Flag | Description |
-|------|-------------|
-| `-i`, `--interface <name>` | Network interface to listen on (default: `eno1`) |
-| `-c`, `--config <path>` | Path to the detection threshold config file |
-| `-v`, `--verbose` | Print every TCP segment, not just alerts |
-| `-w`, `--workers <n>` | Number of worker threads (default: 4, max: 32) |
-| `-h`, `--help` | Show help |
+| Flag | Description | Default |
+|------|-------------|---------|
+| `-i`, `--interface <name>` | Network interface to capture on | `eno1` |
+| `-c`, `--config <path>` | Path to threshold config file | none |
+| `-v`, `--verbose` | Print every packet, not only alerts | off |
+| `-q`, `--quiet` | Suppress stdout, write to log file only | off |
+| `-d`, `--daemon` | Daemonize (double-fork, stdin/out/err → /dev/null) | off |
+| `-w`, `--workers <n>` | Worker thread count (1–32) | 4 |
+| `-h`, `--help` | Show help | |
 
----
+### Database connection (environment variables)
 
-## Docker
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `TCPWATCH_DB_HOST` | `db` | MySQL host |
+| `TCPWATCH_DB_PORT` | `3306` | MySQL port |
+| `TCPWATCH_DB_USER` | `root` | MySQL user |
+| `TCPWATCH_DB_PASS` | `rootpassword` | MySQL password |
+| `TCPWATCH_DB_NAME` | `tcpwatch_db` | Database name |
 
-The project includes a Dockerfile so you can run tcpwatch on any machine
-(e.g. macOS) without building on the host.
-
-### Building the image
-
-```bash
-# From the project root
-docker build -f Docker/Dockerfile -t tcpwatch .
-```
-
-### Running
-
-```bash
-# Listen on the host's network interface
-docker run --rm -it --net=host --cap-add=NET_RAW tcpwatch -i eth0
-
-# With a config file
-docker run --rm -it --net=host --cap-add=NET_RAW \
-    -v $(pwd)/conf:/app/conf \
-    tcpwatch -i eth0 -c conf/thresholds.conf
-```
-
-| Docker flag | Why |
-|-------------|-----|
-| `--net=host` | Gives access to the host's network interfaces (required for frame capture) |
-| `--cap-add=NET_RAW` | Permission to open a raw socket without full root |
-| `-v $(pwd)/conf:/app/conf` | Mounts the config directory from the host |
-
-> **Note (macOS):** Docker Desktop on macOS runs containers inside a lightweight
-> Linux VM. The `--net=host` flag gives access to that VM's interfaces (e.g. `eth0`),
-> not directly to macOS interfaces. Traffic going through the Docker network will
-> still be visible.
+`make run` sets these automatically to point at the local container
+(`127.0.0.1:3306`).
 
 ---
 
 ## Detection threshold configuration
 
-Detection thresholds can be loaded from an INI-style config file.
-The default file is at `conf/thresholds.conf`.
+Every detector is configured through a **three-layer priority chain**.
+Each layer overrides only the values it provides; everything else falls
+through to the layer below:
 
-### File format
+```
+priority (highest → lowest)
+──────────────────────────────────────────────────────
+3. database  attack_config table   ← wins if a row exists for the module
+2. .conf file                      ← applied if -c flag was given
+1. compiled-in defaults            ← always the baseline
+──────────────────────────────────────────────────────
+```
+
+On the **first run**, before the `attack_config` table has any rows, the
+`.conf` file drives all thresholds exactly as before. As you insert rows
+into `attack_config` (manually or via a future API), those values take over
+for the affected modules without touching the file.
+
+### .conf file
+
+The default file lives at `conf/thresholds.conf` and is the recommended
+starting point for tuning before a management API is available.
 
 ```ini
 # Comments start with #
-# Each module has its own [section_name]
-
 [syn_flood]
 enabled=1
 threshold=200
 window_seconds=1
 completion_ratio=0.2
 ban_duration=300
-
-[port_scan]
-enabled=1
-threshold=20
-window_seconds=5
-completion_ratio=0.0
-ban_duration=600
 ```
 
-### Available parameters
+Missing keys keep their compiled-in defaults. You can override only the
+modules you want to tune.
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `enabled` | 0/1 | Enable or disable the module |
-| `threshold` | uint32 | Trigger threshold — meaning depends on the module (packet count, unique ports, suspicion score) |
-| `window_seconds` | uint32 | Detection time window in seconds |
-| `completion_ratio` | float | Ratio used by `syn_flood` (ACK/SYN) and `sockstress` (zero-win/total) |
-| `ban_duration` | uint32 | Ban duration in seconds (not yet implemented) |
+### Overriding via the database
 
-### Default behavior
+Insert a row into `attack_config` to make the DB the authoritative source
+for that module. The sensor reads this table at startup — no restart or file
+edit needed once the row is there.
 
-If the `-c` flag is not provided, tcpwatch uses the defaults compiled into the code.
-If a config file is provided but a section or key is missing, the default value stays
-unchanged.
+```sql
+-- look up the module id
+SELECT id FROM attack_types WHERE name = 'syn_flood';  -- e.g. 1
+
+-- insert or update thresholds for syn_flood
+INSERT INTO attack_config
+    (attack_type_id, is_enabled, threshold, window_seconds,
+     completion_ratio, ban_duration_seconds)
+VALUES (1, 1, 100, 1, 0.2000, 300)
+ON DUPLICATE KEY UPDATE
+    threshold      = VALUES(threshold),
+    window_seconds = VALUES(window_seconds);
+```
+
+At startup tcpwatch prints which source each module used:
+
+```
+[config] syn_flood                loaded from database
+[config] port_scan                using file/default (no DB row)
+```
+
+### Parameters
+
+| Parameter | Type | Meaning |
+|-----------|------|---------|
+| `enabled` | 0/1 | Enable or disable this module |
+| `threshold` | uint | Trigger level — packet count, unique ports, or suspicion score depending on module |
+| `window_seconds` | uint | Rolling detection window |
+| `completion_ratio` | float | Used by `syn_flood` (min ACK/SYN ratio) and `sockstress` (zero-window ACK ratio) |
+| `ban_duration` | uint | Future ban expiry in seconds |
 
 ### Default threshold values
 
-| Module | threshold | window_seconds | completion_ratio | ban_duration |
-|--------|-----------|----------------|------------------|--------------|
-| `syn_flood` | 200 | 1 | 0.2 | 300 |
-| `port_scan` | 20 | 5 | — | 600 |
-| `fin_scan` | 20 | 5 | — | 600 |
-| `xmas_scan` | 20 | 5 | — | 600 |
-| `ack_scan` | 20 | 5 | — | 600 |
-| `synack_flood` | 200 | 1 | — | 300 |
-| `ack_flood` | 200 | 1 | — | 300 |
-| `rst_injection` | 5 | 3 | — | 600 |
-| `fin_injection` | 5 | 3 | — | 600 |
-| `session_hijack` | 8 | 10 | — | 600 |
-| `sockstress` | 20 | 5 | 0.8 | 600 |
+| Module | threshold | window_seconds | completion_ratio |
+|--------|-----------|----------------|-----------------|
+| `syn_flood` | 200 | 1 | 0.2 |
+| `port_scan` | 20 | 5 | — |
+| `fin_scan` | 20 | 5 | — |
+| `xmas_scan` | 20 | 5 | — |
+| `ack_scan` | 20 | 5 | — |
+| `synack_flood` | 200 | 1 | — |
+| `ack_flood` | 200 | 1 | — |
+| `rst_injection` | 5 | 3 | — |
+| `fin_injection` | 5 | 3 | — |
+| `session_hijack` | 8 (score) | 10 | — |
+| `sockstress` | 20 | 5 | 0.8 |
+| `udp_flood` | 500 | 1 | — |
+| `udp_port_scan` | 20 | 5 | — |
+| `dns_amplification` | 100 | 1 | — |
+| `ntp_amplification` | 100 | 1 | — |
+| `ssdp_reflection` | 100 | 1 | — |
+| `memcached_amplification` | 50 | 1 | — |
 
 ---
 
-## Frame parsing: Ethernet - IP - TCP
+## Database
 
-Every frame goes through three parsing stages in `parser.c`.
-Here is exactly what gets extracted at each stage:
+### Schema overview
 
-### Stage 1 — Ethernet frame (14 bytes)
+The schema is applied automatically on first container start via
+`database/init.sql`.
 
-```
- Bytes:   0        5  6       11  12  13
-        +----------+----------+--------+
-        | DST MAC  | SRC MAC  |  TYPE  |
-        | 6 bytes  | 6 bytes  |2 bytes |
-        +----------+----------+--------+
-                                  |
-                                  v
-                          0x0800 = IPv4  -> accept
-                          other  = drop
-```
+| Table | Purpose |
+|-------|---------|
+| `attack_types` | Registry of detector module names and categories. Seeded by the sensor on first connection. |
+| `attack_config` | Per-detector thresholds. Rows read by the sensor at startup as the highest-priority config layer, overriding the `.conf` file. Empty on first run — the `.conf` file applies until rows are inserted. |
+| `attacker_profiles` | One row per unique `(source_ip, attack_type)` pair. Accumulates OS guess, IP class, reverse DNS, alert count, and packet count. |
+| `attack_events` | Individual alert records — the core time-series data. Each alert references an attacker profile. |
+| `sensor_sessions` | Start/stop records for each sensor invocation. Tracks interface, worker count, frame counts, and drop counters. Used for uptime and gap analysis. |
+| `ban_list` | Prepared for the future response layer. Supports timed bans with `expires_at` and distinguishes automated sensor bans from manual operator bans via `created_by`. |
 
-> **What we check:** The `ether_type` field. If it is not `0x0800` (IPv4),
-> the frame is dropped — tcpwatch only analyzes IPv4 traffic.
-
-### Stage 2 — IPv4 header (min. 20 bytes)
+### Data flow
 
 ```
- Bytes:  14       15    16-17    18-19     20     21
-        +--------+-----+--------+--------+------+----------+
-        |VER+IHL |DSCP |TOTAL   |IDENT   | TTL  |PROTOCOL  | ...
-        |        |     |LENGTH  |        |      |          |
-        +--------+-----+--------+--------+------+----------+
-           |                                |        |
-           v                                v        v
-     IHL x 4 = IP header           saved for      6 = TCP -> accept
-     length (min 20 bytes)         attacker        other = drop
-                                   profiling
-
- Bytes:  26-29       30-33
-        +-----------+-----------+
-        |  SRC IP   |  DST IP   |
-        | 4 bytes   | 4 bytes   |
-        +-----------+-----------+
-              |            |
-              v            v
-         ntohl() ->    ntohl() ->
-         host order    host order
+Alert fires in detector.feed()
+        ↓
+ap_record_alert()         update in-memory attacker profile
+        ↓
+db_log_alert()            MySQL write (best-effort, non-blocking to file logging)
+        ├── UPSERT attacker_profiles   (INSERT … ON DUPLICATE KEY UPDATE)
+        └── INSERT attack_events
 ```
-
-> **What we check:** The `protocol` field must be `6` (TCP). The `version_ihl`
-> field gives us the IP header length (can be larger than 20 when IP options
-> are present). `TTL` is saved for OS fingerprinting of the attacker.
-
-### Stage 3 — TCP header (min. 20 bytes)
-
-```
- Offset from IP start:
-        +----------+----------+----------+----------+
-        | SRC PORT | DST PORT | SEQ NUM  | ACK NUM  |
-        | 2 bytes  | 2 bytes  | 4 bytes  | 4 bytes  |
-        +----------+----------+----------+----------+
-
-        +----------+----------+----------+
-        |DATA OFF  |  FLAGS   | WINDOW   |
-        |+ reserved| 1 byte   |  SIZE    |
-        +----------+----------+----------+
-              |         |          |
-              v         v          v
-         TCP header  bitmask:    window size
-         length      SYN ACK    (key for
-                     RST FIN    sockstress)
-                     PSH URG
-                     ECE CWR
-```
-
-> **TCP flags — the main data that detectors operate on:**
->
-> | Flag | Value | Meaning |
-> |------|-------|---------|
-> | `SYN` | `0x02` | Request to open a new connection |
-> | `ACK` | `0x10` | Acknowledgement of received data |
-> | `RST` | `0x04` | Immediate connection reset |
-> | `FIN` | `0x01` | Graceful connection close |
-> | `PSH` | `0x08` | Deliver data to the application immediately |
-> | `URG` | `0x20` | Urgent data |
-
-### Parsing result — `tcp_segment_t` structure
-
-```c
-typedef struct {
-    uint32_t src_ip;         // source IP (host order)
-    uint32_t dst_ip;         // destination IP (host order)
-    uint16_t src_port;       // source port
-    uint16_t dst_port;       // destination port
-    uint32_t seq_num;        // sequence number
-    uint32_t ack_num;        // acknowledgement number
-    uint8_t  flags;          // TCP flags (SYN, ACK, RST, ...)
-    uint16_t window_size;    // TCP window size
-    uint8_t  ttl;            // TTL from IP header
-    const uint8_t *payload;  // pointer to payload data
-    uint16_t payload_len;    // payload length
-} tcp_segment_t;
-```
-
-This structure is passed to every detector. Each module analyzes
-different combinations of these fields.
 
 ---
 
-## Architecture overview
+## Frame parsing: Ethernet → IP → TCP/UDP
 
-tcpwatch uses a **multithreaded producer-consumer** architecture to separate
-fast packet capture from heavier detection work:
+Every captured frame passes through three stages in `parser.c`.
 
-```
-         main()
-           |
-           |-- parse_args()              parse CLI (--interface, --config, --verbose, --workers)
-           |-- install_signal_handlers() SIGINT/SIGTERM -> g_running = 0
-           |-- log_open()                open logs/<interface>.log
-           |-- config_load()             load thresholds from file (optional)
-           |-- ap_init()                 initialize attacker profiler
-           |-- register_detectors()      register 11 detection modules
-           |-- ring_init()               allocate ring buffer (1024 slots)
-           |-- worker_pool_start()       spawn N worker threads
-           |-- capture_init()            open raw socket
-           |
-           |-- capture_loop() <--------- PRODUCER (main thread)
-           |       |
-           |       |   recvfrom() -> raw Ethernet frame
-           |       |         |
-           |       v         v
-           |     on_frame(data, len)
-           |       |
-           |       +-- ring_push()       copy frame into ring buffer (non-blocking)
-           |                             if ring is full -> drop frame, increment counter
-           |
-           |                    RING BUFFER (1024 x 64KB slots)
-           |                    mutex + condvar synchronization
-           |                             |
-           |              +--------------+--------------+
-           |              |              |              |
-           |           Worker 1       Worker 2       Worker N
-           |              |              |              |
-           |              +-- ring_pop()               (blocks until data available)
-           |              +-- parser_parse()           (parallel — stateless, no lock)
-           |              +-- [lock process_mutex]
-           |              |     +-- ap_feed_packet()   update attacker profile
-           |              |     +-- detector.feed()    run all 11 detectors
-           |              |     |     +-- alert?  -> printf + log_write + ap_record_alert
-           |              |     +-- tick() (once/sec)  expire stale hash table entries
-           |              +-- [unlock process_mutex]
-           |
-           |-- capture_destroy()         close socket
-           |-- ring_shutdown()           wake all workers, let them drain and exit
-           |-- worker_pool_stop()        join all worker threads
-           |-- ap_dump_all()             resolve reverse DNS, write profiles to logs/ip/*.profile
-           |-- cleanup detectors
-           |-- config_free()
-           |-- log_close()
-           +-- exit
-```
+### Stage 1 — Ethernet (14 bytes)
 
-### Key design principles
+Reads `ether_type`. Only `0x0800` (IPv4) is accepted; all other frames are
+dropped immediately.
 
-- **The producer never blocks on consumers.** If the ring buffer is full, the
-  frame is dropped and a counter is incremented. This keeps the capture thread
-  at wire speed.
-- **Parsing is parallel.** `parser_parse()` is stateless, so all workers can
-  parse frames concurrently without any lock.
-- **Detection is serialized.** Detectors use static hash tables (shared global
-  state), so a `process_mutex` serializes `feed()`, `tick()`, and attacker profile
-  updates. The throughput gain comes from decoupling capture from processing and
-  from parallel parsing.
-- **`main.c` knows nothing about specific attacks.** It only knows the `detector_t`
-  interface and iterates over an array of detectors. Adding a new attack type means
-  creating a new file in `modules/` and adding one line to the registration table.
+### Stage 2 — IPv4 (minimum 20 bytes)
+
+Reads IHL, TTL, protocol, source IP, destination IP. Only protocol `6` (TCP) and
+`17` (UDP) are forwarded. TTL is carried forward for OS fingerprinting.
+
+### Stage 3 — TCP (minimum 20 bytes) or UDP (8 bytes)
+
+TCP: extracts source/dest ports, sequence number, flags byte, window size, and
+payload.  
+UDP: extracts source/dest ports and payload length from the UDP header length
+field (not the IP total length, to avoid counting Ethernet padding).
+
+All multi-byte fields are converted from network byte order (`ntohs` / `ntohl`)
+at parse time. Everything downstream works in host byte order.
 
 ---
 
@@ -371,453 +408,174 @@ fast packet capture from heavier detection work:
 
 ### `capture_impl.c` — frame capture
 
-| Aspect | Description |
-|--------|-------------|
-| **How it works** | Opens a raw socket with `AF_PACKET` + `SOCK_RAW` using protocol `ETH_P_ALL` |
-| **Mode** | Enables **promiscuous mode** (`IFF_PROMISC`) — the NIC receives *all* frames, not just those addressed to it |
-| **Loop** | `recvfrom()` in a loop -> callback `on_frame()` for each frame |
-| **Buffer** | 65536 bytes — fits the maximum Ethernet frame size including jumbo frames |
-| **Termination** | Checks the `g_running` flag (set to 0 by `SIGINT`/`SIGTERM`) |
-| **Cleanup** | Disables promiscuous mode and closes the socket |
+Opens `AF_PACKET + SOCK_RAW + ETH_P_ALL`, enables promiscuous mode via
+`SIOCGIFFLAGS/SIOCSIFFLAGS`, and runs `recvfrom()` in a loop. On shutdown it
+disables promiscuous mode and closes the socket.
 
 ### `ring_buffer.c` — shared frame queue
 
-| Aspect | Description |
-|--------|-------------|
-| **Capacity** | 1024 slots, each up to 64KB (power-of-2 for bitmask indexing) |
-| **Push (producer)** | Non-blocking — copies frame into the next slot. If full, drops the frame and increments a drop counter |
-| **Pop (consumers)** | Blocking — waits on a condition variable until a frame is available or shutdown is signaled |
-| **Shutdown** | `ring_shutdown()` sets a flag and broadcasts to all waiting consumers so they can exit cleanly |
-| **Memory** | Slots are heap-allocated (~64MB total). Freed on `ring_destroy()` |
+1024-slot circular buffer, each slot up to 64 KB. Push is non-blocking (drops
+and counts on full). Pop blocks on a condition variable. `ring_shutdown()`
+broadcasts to wake all sleeping consumers.
 
 ### `worker_pool.c` — consumer thread pool
 
-| Aspect | Description |
-|--------|-------------|
-| **Thread count** | Configurable via `-w` flag (default 4, max 32) |
-| **Per-thread work** | `ring_pop()` -> `parser_parse()` (no lock) -> lock -> detectors + profiler -> unlock |
-| **Locking** | `process_lock` serializes detector and profiler access. `log_lock` serializes log file writes |
-| **Tick** | Whichever worker notices 1 second has passed calls `tick()` on all detectors (under `process_lock`) |
+Each worker: `ring_pop()` → `parser_parse()` / `parser_parse_udp()` (no lock) →
+acquire `process_lock` → detectors + profiler → release. A single worker per
+second calls `tick()` on all detectors to expire stale entries.
 
-### `parser.c` — Ethernet - IP - TCP parsing
+### `attacker_profile.c` — per-IP intelligence
 
-| Aspect | Description |
-|--------|-------------|
-| **Input** | Raw frame bytes + length |
-| **Output** | A filled `tcp_segment_t` structure, or `-1` if the frame is not TCP/IPv4 |
-| **Validation** | Checks minimum length at every stage (14B Eth, 20B IP, 20B TCP) |
-| **Byte order** | Converts with `ntohs()`/`ntohl()` — network uses big-endian, CPU uses little-endian |
-| **Helpers** | `parser_ip_to_str()` — IP to string, `parser_flags_to_str()` — flags to "SYN\|ACK" |
-
-### `attacker_profile.c` — attacker IP profiling
-
-| Aspect | Description |
-|--------|-------------|
-| **Trigger** | Every packet -> `ap_feed_packet()`, every alert -> `ap_record_alert()` |
-| **Collects** | OS fingerprint (TTL -> Linux/Windows/macOS), IP classification (private/public/reserved/loopback), reverse DNS, timeline, attack types, targeted ports and services |
-| **Output** | Files at `logs/ip/<address>.profile` with a full intelligence report |
-| **Analysis** | Automatically determines the likely attack goal (Web/Database/SSH/...) and pattern (focused/wide scan/multi-vector) |
-| **Reverse DNS** | Resolved at shutdown time via `getnameinfo()` to avoid blocking the capture path |
+Collects TTL-based OS guess (Linux/Windows/macOS/Cisco), IP classification
+(private/public/reserved/loopback/multicast), targeted service identification,
+attack timeline, and pattern analysis. Written to `logs/ip/<ip>.profile` on clean
+shutdown. Reverse DNS is resolved at shutdown to avoid blocking the capture path.
 
 ### `config_parser.c` — INI config parser
 
-| Aspect | Description |
-|--------|-------------|
-| **Format** | Sections `[name]`, key-value pairs `key=value`, comments with `#` |
-| **API** | `config_load(path)` -> load file, `config_get(section, &cfg)` -> get section settings, `config_free()` -> free memory |
-| **Behavior** | Fields not present in the file remain unchanged — you can override only specific thresholds |
-| **Limits** | Max 32 sections, 8 keys per section — enough for all detectors |
+Reads `[section] key=value` files. Fields absent from the file keep their
+compiled-in defaults. Max 32 sections, 8 keys each.
+
+### `db_logger.c` — MySQL persistence
+
+Uses `libmysqlclient` prepared statements for all writes. Thread-safe under the
+existing `process_lock`. Detects transparent reconnects via MySQL thread-id delta
+and re-prepares all statements automatically. Graceful degradation: DB failures
+never interrupt capture or file logging.
 
 ### `hash_utils.h` — shared hash functions
 
-| Aspect | Description |
-|--------|-------------|
-| **Type** | Header-only (`static inline`) — no `.c` file, no extra compilation |
-| **Functions** | `ip_hash()` — hash an IPv4 address, `flow_hash()` — hash a 3-tuple (src, dst, port), `port_set_add()` — 65536-bit port bitset |
-| **Usage** | Shared by 8 detectors instead of duplicating the code in each module |
+Header-only (`static inline`). Provides `ip_hash()`, `flow_hash()`, and
+`port_set_add()` (65536-bit port bitset). Shared by 8 detectors.
 
 ---
 
-## Attack detection modules
+## TCP detection modules
 
-Every module implements the same interface:
+Every TCP module implements the `detector_t` interface:
 
 ```c
 typedef struct {
     const char *name;
     int   (*init)(const detector_config_t *cfg);
-    int   (*feed)(const tcp_segment_t *seg, alert_t *out);  // 0=nothing, 1=alert
-    void  (*tick)(void);     // cleanup every 1s
+    int   (*feed)(const tcp_segment_t *seg, alert_t *out);
+    void  (*tick)(void);
     void  (*reset)(void);
     void  (*cleanup)(void);
 } detector_t;
 ```
 
----
+| Module | Key | Alert condition |
+|--------|-----|----------------|
+| `syn_flood` | dst_ip:dst_port | SYN count ≥ 200/s **and** ACK/SYN ratio < 0.2 |
+| `port_scan` | src_ip | ≥ 20 unique dst ports with SYN in 5 s |
+| `fin_scan` | src_ip | ≥ 20 unique dst ports with bare FIN in 5 s |
+| `xmas_scan` | src_ip | ≥ 20 unique dst ports with FIN+PSH+URG in 5 s |
+| `ack_scan` | src_ip | ≥ 20 unique dst ports with bare ACK in 5 s |
+| `synack_flood` | dst_ip | ≥ 200 SYN+ACK to same victim in 1 s |
+| `ack_flood` | dst_ip:dst_port | ≥ 200 bare ACK to same endpoint in 1 s |
+| `rst_injection` | src→dst:port | ≥ 5 RST on same flow in 3 s |
+| `fin_injection` | src→dst:port | ≥ 5 FIN on same flow in 3 s |
+| `session_hijack` | 4-tuple | suspicion score ≥ 8 in 10 s (TTL shift >10 hops + window shrink + SEQ anomaly) |
+| `sockstress` | src→dst:port | ≥ 20 zero-window ACK **and** ≥ 80 % zero-window ratio in 5 s |
 
-### 1. SYN Flood
+### Session hijack scoring
 
-```
-Attacker                            Server (victim)
-    |                                  |
-    +-- SYN ------------------------------>|
-    +-- SYN ------------------------------>|  <- server allocates resources
-    +-- SYN ------------------------------>|    for each SYN, waits for
-    +-- SYN ------------------------------>|    an ACK that never comes
-    +-- SYN ------------------------------>|
-    :   (hundreds/second)                  :
-```
+The `session_hijack` module accumulates a per-connection suspicion score from
+three independent signals:
 
-| | Details |
-|---|---|
-| **What it analyzes** | TCP flags: counts `SYN` (without ACK), `SYN+ACK`, and bare `ACK` packets |
-| **Key** | Destination IP + destination port (the attacked endpoint) |
-| **How it works** | Calculates the `ACK/SYN` ratio — in normal traffic, every SYN gets an ACK. During a flood, most SYNs are never completed |
-| **Alert condition** | `syn_count >= 200/s` **AND** `ack_count / syn_count < 0.2` |
-| **Time window** | 1 second |
+| Signal | Points | Trigger |
+|--------|--------|---------|
+| TTL shift | 3 | TTL changed by more than 10 hops from baseline |
+| Window shrink | 2 | Advertised window fell below 1/4 of the established baseline |
+| SEQ backward | 4 | Sequence number jumped behind the high-water mark |
+| SEQ far ahead | 3 | Sequence number jumped > 200 000 bytes ahead |
 
----
-
-### 2. Port Scan
-
-```
-Attacker                            Target
-    |                                |
-    +-- SYN -> port 22 ---------------->|
-    +-- SYN -> port 80 ---------------->|  <- different ports
-    +-- SYN -> port 443 --------------->|    from the same IP
-    +-- SYN -> port 3306 -------------->|
-    +-- SYN -> port 8080 -------------->|
-    :   (scanning)                      :
-```
-
-| | Details |
-|---|---|
-| **What it analyzes** | TCP flags: counts `SYN` (without ACK) packets — typical connection attempts |
-| **Key** | Source IP (attacker) |
-| **How it works** | Uses a **65536-bit bitset** (one bit per TCP port) to count unique destination ports |
-| **Alert condition** | `unique_ports >= 20` within 5 seconds from one IP |
-| **Time window** | 5 seconds |
+Score ≥ 8 within the 10-second window triggers an alert. Window *growth* (TCP
+slow-start) and CDN routing TTL jitter (≤ 10 hops) are explicitly not penalised
+to avoid false alarms on legitimate large downloads.
 
 ---
 
-### 3. FIN Scan
+## UDP detection modules
 
-```
-Attacker                            Target
-    |                                |
-    +-- FIN -> port 22 ---------------->| -> no response = port open
-    +-- FIN -> port 80 ---------------->| -> RST = port closed
-    +-- FIN -> port 443 --------------->|
-    :                                   :
-```
+UDP modules use the same pattern but implement `udp_detector_t` (takes
+`udp_segment_t*`):
 
-| | Details |
-|---|---|
-| **What it analyzes** | TCP flags: looks for packets with **only** the `FIN` flag set (no other flags) |
-| **Key** | Source IP |
-| **How it works** | Port bitset — same as port_scan but filters on different flags |
-| **Alert condition** | `unique_ports >= 20` within 5 seconds |
-| **Why it's an attack** | Normal TCP traffic never sends a bare FIN to a port with no existing connection |
-
----
-
-### 4. XMAS Scan
-
-```
-Attacker                            Target
-    |                                |
-    +-- FIN+PSH+URG -> port 22 ------->|  <- "Christmas tree" — all
-    +-- FIN+PSH+URG -> port 80 ------->|    three flags lit up
-    +-- FIN+PSH+URG -> port 443 ------>|    at the same time
-    :                                   :
-```
-
-| | Details |
-|---|---|
-| **What it analyzes** | TCP flags: looks for the combination `FIN + PSH + URG` **without** SYN/ACK/RST |
-| **Key** | Source IP |
-| **How it works** | Port bitset like port_scan/fin_scan |
-| **Alert condition** | `unique_ports >= 20` within 5 seconds |
-| **Why it's an attack** | The FIN+PSH+URG combination does not occur in normal TCP communication. Such a packet can bypass simple firewalls |
-
----
-
-### 5. ACK Scan
-
-```
-Attacker                            Target
-    |                                |
-    +-- ACK -> port 22 ---------------->| -> RST = port unfiltered
-    +-- ACK -> port 80 ---------------->| -> no response = port filtered
-    +-- ACK -> port 443 --------------->|
-    :                                   :
-```
-
-| | Details |
-|---|---|
-| **What it analyzes** | TCP flags: looks for packets with **only** the `ACK` flag set (nothing else) |
-| **Key** | Source IP |
-| **How it works** | Port bitset — counts unique destination ports |
-| **Alert condition** | `unique_ports >= 20` within 5 seconds |
-| **Why it's an attack** | Used to map firewall rules. A bare ACK without a prior handshake should not go to many different ports |
-
----
-
-### 6. SYN-ACK Flood
-
-```
-Attacker        Multiple servers         Victim
-    |                 |                      |
-    +- SYN ---------->|                      |  (spoofed src = victim)
-    |                 +-- SYN+ACK ---------->|
-    +- SYN ---------->|                      |
-    |                 +-- SYN+ACK ---------->|  <- reflection attack
-    :                 :                      :
-```
-
-| | Details |
-|---|---|
-| **What it analyzes** | TCP flags: counts packets with flags `SYN + ACK` |
-| **Key** | **Destination** IP (the reflection victim) |
-| **How it works** | Counts SYN+ACK packets arriving at one destination IP — a normal host does not receive hundreds of SYN+ACK without sending SYN first |
-| **Alert condition** | `synack_count >= 200` within 1 second |
-| **Time window** | 1 second |
-
----
-
-### 7. ACK Flood
-
-```
-Attacker                            Server (victim)
-    |                                  |
-    +-- ACK ------------------------------>| port 80
-    +-- ACK ------------------------------>| port 80
-    +-- ACK ------------------------------>| port 80  <- same port,
-    +-- ACK ------------------------------>| port 80    high volume
-    :   (hundreds/second)                  :
-```
-
-| | Details |
-|---|---|
-| **What it analyzes** | TCP flags: counts packets with **only** the `ACK` flag set |
-| **Key** | Destination IP + destination port (endpoint) |
-| **Difference from ACK Scan** | ACK Scan = many **different** ports (reconnaissance). ACK Flood = **same** port, high volume (DoS) |
-| **Alert condition** | `ack_count >= 200` to one endpoint within 1 second |
-| **Time window** | 1 second |
-
----
-
-### 8. RST Injection
-
-```
-Host A <------ established connection ------> Host B
-                        |
-               Attacker | (spoofs Host A's IP)
-                        |
-                        +-- RST ----------------> Host B
-                        +-- RST ----------------> Host B  <- killing
-                        +-- RST ----------------> Host B    the connection
-```
-
-| | Details |
-|---|---|
-| **What it analyzes** | TCP flags: counts packets with the `RST` flag set (RST may appear with ACK) |
-| **Key** | (source IP, destination IP, destination port) — a specific connection |
-| **How it works** | A normal connection reset sends **1 RST**. Multiple RSTs to the same flow = injection attempt |
-| **Alert condition** | `rst_count >= 5` for the same connection within 3 seconds |
-| **Time window** | 3 seconds |
-
----
-
-### 9. FIN Injection
-
-```
-Host A <------ established connection ------> Host B
-                        |
-               Attacker | (spoofs Host A's IP)
-                        |
-                        +-- FIN ----------------> Host B
-                        +-- FIN+ACK ------------> Host B  <- forcing
-                        +-- FIN ----------------> Host B    connection close
-```
-
-| | Details |
-|---|---|
-| **What it analyzes** | TCP flags: counts packets with the `FIN` flag (FIN, FIN+ACK, FIN+PSH+ACK) — excludes SYN and RST |
-| **Key** | (source IP, destination IP, destination port) — a specific connection |
-| **Difference from FIN Scan** | FIN Scan = bare FIN to **many ports** (reconnaissance). FIN Injection = many FINs to the **same** connection (disruption) |
-| **Alert condition** | `fin_count >= 5` for the same connection within 3 seconds |
-| **Time window** | 3 seconds |
-
----
-
-### 10. Session Hijack
-
-```
-Host A <------ established connection ------> Host B
-                        |
-               Attacker | (impersonates Host A)
-                        |
-                        +-- ACK + data ---------> Host B
-                        |   TTL = 47 (!)            <- suddenly different TTL
-                        |   window = 8192 (!)        <- different TCP window
-                        |   SEQ = rolled back (!)    <- sequence number out of range
-```
-
-| | Details |
-|---|---|
-| **What it analyzes** | Multiple fields at once: `TTL`, `window_size`, `seq_num` — compares against the connection's baseline |
-| **Key** | Full 4-tuple: (src_ip, src_port, dst_ip, dst_port) |
-| **Scoring mechanism** | Each anomaly adds suspicion points: |
-
-| Anomaly | Condition | Points |
-|---------|-----------|--------|
-| **TTL change** | Difference > 3 hops from baseline | +3 |
-| **Window change** | Changed 4x or more | +2 |
-| **SEQ backward** | Sequence number went behind the high-water mark | +4 |
-| **SEQ far jump** | SEQ jumped by > 200KB forward | +3 |
-
-| | |
-|---|---|
-| **Alert condition** | `total_score >= 8` within 10 seconds (= at least 2 strong anomalies) |
-| **Time window** | 10 seconds |
-| **Why it works** | A real host keeps stable TTL, window, and sequential SEQ numbers. An attacker on a different machine has different TTL (different route), different window (different OS/config), and must guess SEQ numbers |
-
----
-
-### 11. Sockstress
-
-```
-Attacker                            Server (victim)
-    |                                  |
-    +-- SYN ------------------------------>|
-    |<------------------------------ SYN+ACK --+
-    +-- ACK (window=0) ------------------>|  <- handshake OK, but window = 0
-    |                                  |    server holds the connection
-    |         (repeat hundreds of times)  |    and waits for the window
-    |                                  |    to open — which never happens
-    :                                  :    -> resource exhaustion
-```
-
-| | Details |
-|---|---|
-| **What it analyzes** | TCP flags: looks for bare `ACK` + the `window_size` field |
-| **Key** | (source IP -> destination IP, destination port) |
-| **How it works** | Counts ACKs with `window_size <= 4` (effectively zero). Calculates the ratio of zero-window ACKs to all ACKs |
-| **Alert condition** | `zero_window_ack >= 20` **AND** `zero_window / total_ack >= 80%` |
-| **Time window** | 5 seconds |
-| **Why it works** | A normal host almost never sends window=0 (only under extreme memory pressure — rare and short-lived). Constant zero-window ACKs to one service = sockstress |
-
----
-
-## Module summary
-
-```
-                   +---------------------------------------------------+
-                   |           CATEGORY: SCANNING                      |
-                   |                                                   |
-                   |  port_scan    SYN -> many ports                   |
-                   |  fin_scan     FIN -> many ports                   |
-                   |  xmas_scan    FIN+PSH+URG -> many ports           |
-                   |  ack_scan     ACK -> many ports                   |
-                   +---------------------------------------------------+
-                   +---------------------------------------------------+
-                   |           CATEGORY: FLOOD (DoS)                   |
-                   |                                                   |
-                   |  syn_flood      SYN -> one endpoint, high volume  |
-                   |  synack_flood   SYN+ACK -> reflection to victim   |
-                   |  ack_flood      ACK -> one endpoint, high volume  |
-                   |  sockstress     ACK(win=0) -> TCB exhaustion      |
-                   +---------------------------------------------------+
-                   +---------------------------------------------------+
-                   |           CATEGORY: INJECTION                     |
-                   |                                                   |
-                   |  rst_injection   many RST -> same connection      |
-                   |  fin_injection   many FIN -> same connection      |
-                   +---------------------------------------------------+
-                   +---------------------------------------------------+
-                   |           CATEGORY: SESSION HIJACK                |
-                   |                                                   |
-                   |  session_hijack  TTL + window + SEQ anomalies     |
-                   +---------------------------------------------------+
-```
+| Module | Key | Alert condition |
+|--------|-----|----------------|
+| `udp_flood` | dst_ip:dst_port | ≥ 500 UDP packets to same endpoint in 1 s |
+| `udp_port_scan` | src_ip | ≥ 20 unique dst ports in 5 s |
+| `dns_amplification` | dst_ip | ≥ 100 DNS responses (src port 53, payload ≥ 64 B) in 1 s |
+| `ntp_amplification` | dst_ip | ≥ 100 NTP responses (src port 123, payload ≥ 100 B) in 1 s |
+| `ssdp_reflection` | dst_ip | ≥ 100 SSDP responses (src port 1900, payload ≥ 100 B) in 1 s |
+| `memcached_amplification` | dst_ip | ≥ 50 memcached responses (src port 11211, payload ≥ 100 B) in 1 s |
 
 ---
 
 ## Directory structure
 
 ```
-tcpwatch/
-|-- src/
-|   |-- main.c                  # entry point, CLI, producer loop, detector registration
-|   |-- capture_impl.c          # raw socket AF_PACKET, promiscuous mode
-|   |-- capture.h               # capture interface
-|   |-- parser.c                # Ethernet->IP->TCP parser (hand-written, from scratch)
-|   |-- parser.h                # header structs + tcp_segment_t
-|   |-- ring_buffer.c           # lock-based ring buffer (producer-consumer queue)
-|   |-- ring_buffer.h           # ring buffer interface
-|   |-- worker_pool.c           # consumer thread pool (pthreads)
-|   |-- worker_pool.h           # worker pool interface
-|   |-- config_parser.c         # INI config file parser
-|   |-- config_parser.h         # config_load/get/free interface
-|   |-- attacker_profile.c      # attacker IP profiling + reverse DNS
-|   +-- attacker_profile.h
-|
-|-- modules/
-|   |-- detector.h              # shared detector_t + alert_t interface
-|   |-- detector.c              # helper (alert_level_str)
-|   |-- hash_utils.h            # shared hash functions (header-only)
-|   |-- syn_flood/              # SYN flood detection
-|   |-- port_scan/              # port scan detection
-|   |-- fin_scan/               # FIN scan detection
-|   |-- xmas_scan/              # XMAS scan detection
-|   |-- ack_scan/               # ACK scan detection
-|   |-- synack_flood/           # SYN-ACK flood (reflection) detection
-|   |-- ack_flood/              # ACK flood detection
-|   |-- rst_injection/          # RST injection detection
-|   |-- fin_injection/          # FIN injection detection
-|   |-- session_hijack/         # TCP session hijack detection
-|   +-- sockstress/             # sockstress attack detection
-|
-|-- conf/
-|   +-- thresholds.conf         # detection thresholds (INI format)
-|
-|-- Docker/
-|   +-- Dockerfile              # production image (multi-stage build)
-|
-|-- test/
-|   |-- automated/              # automated tests (pytest)
-|   |   |-- conftest.py         # fixtures: building, containers, tcpwatch runner
-|   |   |-- requirements.txt    # Python dependencies (pytest)
-|   |   |-- test_flood_detectors.py
-|   |   +-- test_scan_detectors.py
-|   |-- manual/                 # manual tests (attack scripts)
-|   |   |-- start_containers.sh
-|   |   +-- attacks/            # scripts that generate attacks (hping3, nmap, scapy)
-|   |       |-- syn_flood.sh
-|   |       |-- syn_scan.sh
-|   |       |-- fin_scan.sh
-|   |       |-- xmas_scan.sh
-|   |       |-- ack_scan.sh
-|   |       |-- ack_flood.sh
-|   |       |-- synack_flood.sh
-|   |       |-- rst_injection.sh
-|   |       |-- fin_injection.sh
-|   |       |-- sockstress.sh
-|   |       +-- session_hijack.sh
-|   +-- docker/                 # Docker for test environment
-|       |-- Dockerfile          # attacker image (Kali Linux + tools)
-|       +-- docker-compose.yml  # test network (attacker + target)
-|
-|-- logs/                       # (created automatically at runtime)
-|   |-- eno1.log                # alert log per interface
-|   +-- ip/
-|       +-- 10.0.0.5.profile    # attacker IP profile
-|
-|-- Makefile
-|-- compile_commands.json
-+-- README.md
+packet_analyzer/
+├── docker-compose.yml          # DB container only — sensor runs natively
+├── database/
+│   ├── Dockerfile              # FROM mysql:8.0 + init.sql
+│   └── init.sql                # full schema (6 tables)
+│
+└── analyzer/                   # sensor source tree
+    ├── Makefile                # build + db-start/db-stop/run targets
+    ├── conf/
+    │   └── thresholds.conf     # default detector thresholds
+    ├── src/
+    │   ├── main.c              # entry point, CLI, main loop, detector registration
+    │   ├── capture_impl.c      # AF_PACKET raw socket, promiscuous mode
+    │   ├── capture.h
+    │   ├── parser.c            # Ethernet → IPv4 → TCP/UDP parser
+    │   ├── parser.h            # tcp_segment_t, udp_segment_t, flag constants
+    │   ├── attacker_profile.c  # per-IP OS fingerprint, timeline, service analysis
+    │   ├── ring_buffer.c       # lock-free producer / blocking-consumer queue
+    │   ├── worker_pool.c       # consumer thread pool
+    │   ├── config_parser.c     # INI file parser
+    │   └── db_logger.c         # MySQL persistence (libmysqlclient)
+    │
+    ├── modules/
+    │   ├── detector.h          # detector_t, udp_detector_t, alert_t interfaces
+    │   ├── hash_utils.h        # shared ip_hash, flow_hash, port bitset
+    │   ├── syn_flood/
+    │   ├── port_scan/
+    │   ├── fin_scan/
+    │   ├── xmas_scan/
+    │   ├── ack_scan/
+    │   ├── synack_flood/
+    │   ├── ack_flood/
+    │   ├── rst_injection/
+    │   ├── fin_injection/
+    │   ├── session_hijack/
+    │   ├── sockstress/
+    │   ├── udp_flood/
+    │   ├── udp_port_scan/
+    │   ├── dns_amplification/
+    │   ├── ntp_amplification/
+    │   ├── ssdp_reflection/
+    │   └── memcached_amplification/
+    │
+    ├── test/
+    │   ├── docker/             # attacker + target containers for integration tests
+    │   │   ├── Dockerfile      # Kali Linux with nmap, hping3, scapy
+    │   │   └── docker-compose.yml
+    │   ├── manual/
+    │   │   └── attacks/        # shell scripts — one per attack type + false-positive sims
+    │   └── automated/
+    │       ├── conftest.py     # pytest fixtures (build, docker env, tcpwatch process)
+    │       ├── test_flood_detectors.py
+    │       ├── test_scan_detectors.py
+    │       ├── test_udp_detectors.py
+    │       └── test_false_positives.py  # regression tests for false-alarm fixes
+    │
+    └── logs/                   # created at runtime (gitignored)
+        ├── <interface>.log
+        └── ip/
+            └── <address>.profile
 ```
 
 ---
@@ -826,172 +584,159 @@ tcpwatch/
 
 ### Alert log — `logs/<interface>.log`
 
-```
-[2026-03-22 18:30:45] tcpwatch started on interface: eno1  workers=4
-[2026-03-22 18:30:47] [ALERT] [HIGH] [syn_flood] SYN flood detected: 420 SYN ...  src=10.0.0.5  dst=192.168.1.1:80
-[2026-03-22 18:30:48] [ALERT] [MEDIUM] [port_scan] Port scan detected: 25 unique ports ...  src=10.0.0.5  dst=0.0.0.0:0
-[2026-03-22 18:31:02] tcpwatch stopped cleanly
-```
-
-### Attacker profile — `logs/ip/<address>.profile`
+One line per alert, flushed immediately:
 
 ```
-======================================================
-  ATTACKER PROFILE: 10.0.0.5
-======================================================
-
-[IP Information]
-  Address        : 10.0.0.5
-  Reverse DNS    : attacker.example.com
-  Classification : Private (10.0.0.0/8)
-
-[OS Fingerprint]
-  TTL observed   : 55
-  TTL initial    : 64 (estimated)
-  Hops estimated : 9
-  Window size    : 29200
-  OS guess       : Linux
-
-[Timeline]
-  First seen     : 2026-03-22 18:30:45
-  Last seen      : 2026-03-22 18:31:02
-  Duration       : 17 seconds
-  Total packets  : 4820
-  Total alerts   : 156
-  Alert frequency: 9.18 alerts/sec
-
-[Severity Distribution]
-  INFO           : 0
-  LOW            : 0
-  MEDIUM         : 36
-  HIGH           : 120
-  CRITICAL       : 0
-
-[Attack Types]
-  syn_flood        : 120 alerts  (first: 2026-03-22 18:30:47  last: 2026-03-22 18:31:02)
-  port_scan        : 36 alerts   (first: 2026-03-22 18:30:48  last: 2026-03-22 18:30:55)
-
-[Targeted Services]
-  port 80     HTTP              [Web]             hits: 84
-  port 22     SSH               [Remote-access]   hits: 36
-  port 3306   MySQL             [Database]        hits: 36
-
-[Likely Attack Goal]
-  Primary target category: Web
-  Assessment: targeting web servers (HTTP/HTTPS)
-
-[Attack Pattern Analysis]
-  Pattern: Full reconnaissance — multiple methods and targets
-  Intensity: High (>10 alerts/sec) — likely scripted attack
+[2025-04-01 14:32:11] [ALERT] [HIGH] [syn_flood] SYN flood detected: 847 SYNs, ratio=0.02 in 1s  src=192.168.1.45  dst=10.0.0.1:80
 ```
+
+### Attacker profiles — `logs/ip/<address>.profile`
+
+Written on clean shutdown (Ctrl+C or SIGTERM). Example:
+
+```
+=== Attacker Intelligence Report ===
+IP Address  : 192.168.1.45
+Hostname    : attacker.local
+OS Guess    : Linux (TTL=64)
+IP Class    : Private
+Attack Types: syn_flood, port_scan
+First Seen  : 2025-04-01 14:30:00
+Last Seen   : 2025-04-01 14:35:22
+Alert Count : 12
+Packet Count: 47832
+Goal        : Web server disruption (port 80)
+Pattern     : Focused flood
+```
+
+Profiles are also written to the `attacker_profiles` and `attack_events` tables
+in MySQL.
 
 ---
 
-## Penetration tests
+## Testing
 
-The `test/` directory contains integration tests in two flavors: **automated**
-(pytest) and **manual** (bash scripts). Both use an isolated Docker environment
-to generate real network attacks.
+The test suite runs tcpwatch on the host against two Docker containers (an
+attacker and a target).
 
 ### Requirements
 
-- **Docker** and **Docker Compose** installed on the host
-- **Python 3** with `pytest` (`pip install -r test/automated/requirements.txt`)
-- **sudo** without a password (tcpwatch needs `CAP_NET_RAW` to open a raw socket)
-- C compiler (GCC) — automated tests run `make` before starting
-
-### Test architecture
-
-Tests use two Docker containers connected by a bridge network (`172.28.0.0/16`):
-
-| Container | IP | Role |
-|-----------|-----|------|
-| `tcpwatch_attacker` | `172.28.0.10` | Kali Linux with nmap, hping3, scapy — generates attacks |
-| `tcpwatch_target` | `172.28.0.20` | Ubuntu — attack target |
-
-tcpwatch runs on the host and listens on the bridge interface (`br-<id>`),
-capturing traffic between the containers.
-
-### Automated tests (pytest)
-
-Since tcpwatch needs root for raw sockets, the test fixture starts it with `sudo`
-internally. Run pytest as a regular user:
-
 ```bash
-# Install pytest
-pip install -r test/automated/requirements.txt
-
-# Run all tests
-pytest test/automated/ -v
-
-# Only scan detection tests
-pytest test/automated/test_scan_detectors.py -v
-
-# Only flood/injection tests
-pytest test/automated/test_flood_detectors.py -v
-
-# A specific test
-pytest test/automated/test_scan_detectors.py::TestPortScan -v
+pip install pytest
+sudo apt install docker.io docker-compose-plugin
 ```
 
-### Manual tests
+### Run all tests
 
 ```bash
-# Start the test containers
-cd test/manual && bash start_containers.sh
-
-# Run an attack manually inside the container
-docker exec tcpwatch_attacker bash /attacks/syn_flood.sh
+cd analyzer/test/automated
+sudo pytest -v
 ```
 
-### What happens when you run pytest
+### Test files
 
-1. `pytest` automatically builds tcpwatch (`make clean && make`)
-2. Builds and starts Docker containers (`docker compose up -d`)
-3. For each test:
-   - Starts tcpwatch on the bridge interface (with `sudo`, internally)
-   - Runs the attack script inside the attacker container (e.g. `hping3`, `nmap`, `scapy`)
-   - Waits for traffic to be processed
-   - Stops tcpwatch (`SIGINT`) and parses the logs
-   - Checks that the right detection module generated an alert
-4. After all tests finish, the Docker environment is torn down (`docker compose down -v`)
-
-### Available tests
-
-| File | Tested modules | Attack tool |
-|------|----------------|-------------|
-| `test_scan_detectors.py` | port_scan, fin_scan, xmas_scan, ack_scan | nmap (`-sS`, `-sF`, `-sX`, `-sA`) |
-| `test_flood_detectors.py` | syn_flood, ack_flood, synack_flood, rst_injection, fin_injection, sockstress, session_hijack | hping3, scapy |
-
-### Attack scripts
-
-Scripts in `test/manual/attacks/` are copied into the attacker container and
-executed via `docker exec`. Each script generates a specific traffic pattern:
-
-| Script | Attack |
-|--------|--------|
-| `syn_flood.sh` | SYN flood (hping3) |
-| `syn_scan.sh` | SYN scan (nmap -sS) |
-| `fin_scan.sh` | FIN scan (nmap -sF) |
-| `xmas_scan.sh` | XMAS scan (nmap -sX) |
-| `ack_scan.sh` | ACK scan (nmap -sA) |
-| `ack_flood.sh` | ACK flood (hping3) |
-| `synack_flood.sh` | SYN+ACK reflection (scapy) |
-| `rst_injection.sh` | RST injection (scapy) |
-| `fin_injection.sh` | FIN injection (scapy) |
-| `sockstress.sh` | Sockstress zero-window (scapy) |
-| `session_hijack.sh` | TTL/window/SEQ anomalies (scapy) |
-
-### Troubleshooting
-
-- **"Bridge interface not found"** — Docker has not created the bridge interface yet. Check if the containers are running: `docker ps`
-- **No alerts in logs** — check that tcpwatch has permissions (`sudo`). Check `logs/<interface>.log`
-- **Container timeout** — Docker may need more time to pull images. Start manually: `docker compose -f test/docker/docker-compose.yml up -d`
-- **pytest not found** — install it: `pip install -r test/automated/requirements.txt`
+| File | What it tests |
+|------|---------------|
+| `test_flood_detectors.py` | SYN flood, ACK flood, SYN-ACK flood, RST/FIN injection, sockstress, session hijack |
+| `test_scan_detectors.py` | SYN scan, FIN scan, XMAS scan, ACK scan |
+| `test_udp_detectors.py` | UDP flood, UDP port scan, DNS/NTP/SSDP/memcached amplification |
+| `test_false_positives.py` | CDN download, TCP slow-start window growth, TTL jitter — must NOT alert |
 
 ---
 
-<p align="center">
-  <strong>tcpwatch</strong> — educational IDS written from scratch in C99<br>
-  No external libraries for protocol parsing. No magic. Just bytes.
-</p>
+## Future improvements
+
+### Short term
+
+- **Hot-reload via SIGHUP** — re-read `thresholds.conf` without restarting the
+  sensor. The config parser and `register_detectors()` already support runtime
+  re-initialization; signal handling needs to be wired up.
+
+- **Response layer (Phase 4)** — enforce bans from the `ban_list` table using
+  `libmnl` or `libnetfilter_queue` to insert iptables rules. The schema already
+  has `ban_list` with expiry and `created_by` columns. The compiled-in
+  `ban_duration` per detector is ready to drive this.
+
+- **Hot-reload of DB config via SIGHUP** — `db_load_config()` is already
+  called at startup to read `attack_config`. Wiring it to a SIGHUP handler
+  would let operators push new thresholds to a running sensor without
+  restarting it.
+
+- **IPv6 support** — the parser currently drops non-IPv4 frames at the Ethernet
+  stage. Adding an IPv6 parser path (skipping extension headers) and widening IP
+  fields from `uint32_t` to a `union` would cover IPv6 traffic.
+
+- **pcap replay mode** — add a `--replay <file.pcap>` flag to feed saved captures
+  through the detection pipeline offline. Useful for tuning thresholds against
+  real traffic without a live interface.
+
+### Medium term
+
+- **REST API backend** — the commented-out `api` service in `docker-compose.yml`
+  is a planned FastAPI application that will query `attack_events`,
+  `attacker_profiles`, and `sensor_sessions` to provide a web dashboard and allow
+  operators to manage the ban list and detector configuration remotely.
+
+- **Per-module alert cooldown** — once a detector crosses its threshold it fires
+  on every subsequent packet in the same window. A per-entry cooldown flag (e.g.
+  alert at most once per window per flow) would reduce log noise during sustained
+  attacks without losing the initial alert.
+
+- **Shared flow table** — detectors currently maintain independent per-module
+  hash tables. A shared `flow_table` (connection state machine) would let
+  detectors correlate data across multiple anomalies without duplicating state,
+  and enable proper TCP state tracking (SYN→SYN-ACK→ACK handshake).
+
+### Deployment — remote database server
+
+The current setup runs MySQL locally as a container, which is convenient for
+development. For production (e.g. a sensor on a network tap or router), you would
+move the database to a dedicated remote server:
+
+**On the database server:**
+
+```bash
+# docker-compose.yml — expose on a real port, restrict to sensor IP
+services:
+  db:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: <strong-password>
+      MYSQL_DATABASE: tcpwatch_db
+    ports:
+      - "3306:3306"          # or bind to a specific IP
+    volumes:
+      - mysql_data:/var/lib/mysql
+```
+
+Create a dedicated MySQL user scoped to the sensor's IP:
+
+```sql
+CREATE USER 'tcpwatch'@'<sensor-ip>' IDENTIFIED BY '<strong-password>';
+GRANT SELECT, INSERT, UPDATE ON tcpwatch_db.* TO 'tcpwatch'@'<sensor-ip>';
+FLUSH PRIVILEGES;
+```
+
+Protect the connection with an SSH tunnel or a VPN (WireGuard) so MySQL is never
+directly exposed to the internet.
+
+**On the sensor host — run with remote DB credentials:**
+
+```bash
+TCPWATCH_DB_HOST=<db-server-ip> \
+TCPWATCH_DB_PORT=3306 \
+TCPWATCH_DB_USER=tcpwatch \
+TCPWATCH_DB_PASS=<strong-password> \
+TCPWATCH_DB_NAME=tcpwatch_db \
+sudo -E ./tcpwatch -i eth0
+```
+
+With multiple sensors (e.g. one per network segment), they all write to the same
+database. `sensor_sessions` ties each event back to the originating host and
+interface, so the API can distinguish alerts by sensor.
+
+```
+Sensor A (network segment 1) ─────┐
+                                   ├──→  MySQL server  ──→  FastAPI dashboard
+Sensor B (network segment 2) ─────┘
+```

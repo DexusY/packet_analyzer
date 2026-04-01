@@ -19,6 +19,7 @@ static MYSQL_STMT *g_stmt_insert_event   = NULL;
 static MYSQL_STMT *g_stmt_session_start  = NULL;
 static MYSQL_STMT *g_stmt_session_stop   = NULL;
 static MYSQL_STMT *g_stmt_get_profile    = NULL;   /* [H1] pre-prepared */
+static MYSQL_STMT *g_stmt_load_config    = NULL;
 
 /* Saved config for re-prepare after reconnect [M3]. */
 static db_config_t g_saved_cfg;
@@ -79,6 +80,7 @@ static void close_stmts(void)
     if (g_stmt_session_start)  { mysql_stmt_close(g_stmt_session_start);  g_stmt_session_start  = NULL; }
     if (g_stmt_session_stop)   { mysql_stmt_close(g_stmt_session_stop);   g_stmt_session_stop   = NULL; }
     if (g_stmt_get_profile)    { mysql_stmt_close(g_stmt_get_profile);    g_stmt_get_profile    = NULL; }
+    if (g_stmt_load_config)    { mysql_stmt_close(g_stmt_load_config);    g_stmt_load_config    = NULL; }
 }
 
 static int prepare_all(void)
@@ -124,6 +126,15 @@ static int prepare_all(void)
         " total_alerts   = ?"
         " WHERE id = ?");
     if (!g_stmt_session_stop) return -1;
+
+    /* Load per-detector threshold config from DB.
+       Returns one row (or none) for a given attack_type_id. */
+    g_stmt_load_config = prepare(
+        "SELECT is_enabled, threshold, window_seconds,"
+        "       completion_ratio, ban_duration_seconds"
+        " FROM attack_config"
+        " WHERE attack_type_id = ?");
+    if (!g_stmt_load_config) return -1;
 
     return 0;
 }
@@ -529,6 +540,92 @@ int db_log_alert(const alert_t *alert, const tcp_segment_t *seg)
     }
 
     return 0;
+}
+
+int db_load_config(const char *module_name, detector_config_t *out)
+{
+    if (!g_conn || !g_stmt_load_config) return -1;
+    if (!module_name || !out) return -1;
+
+    /* Resolve module name → attack_type_id from in-process cache.
+       Returns 0 if the module has never been seeded into attack_types. */
+    uint32_t type_id = db_attack_type_id(module_name);
+    if (type_id == 0) return 0;
+
+    /* Bind the single input parameter. */
+    MYSQL_BIND p[1];
+    memset(p, 0, sizeof(p));
+    p[0].buffer_type = MYSQL_TYPE_LONG;
+    p[0].buffer      = &type_id;
+    p[0].is_unsigned = 1;
+
+    if (mysql_stmt_bind_param(g_stmt_load_config, p) != 0) {
+        db_stmt_perror("load_config bind_param", g_stmt_load_config);
+        return -1;
+    }
+    if (mysql_stmt_execute(g_stmt_load_config) != 0) {
+        db_stmt_perror("load_config execute", g_stmt_load_config);
+        return -1;
+    }
+
+    /* Bind result columns:
+         is_enabled          TINYINT(1)   → int8_t
+         threshold           INT UNSIGNED → uint32_t
+         window_seconds      INT UNSIGNED → uint32_t
+         completion_ratio    DECIMAL(5,4) → double (cast to float after fetch)
+         ban_duration_seconds INT UNSIGNED→ uint32_t  */
+    int8_t   is_enabled       = 0;
+    uint32_t threshold        = 0;
+    uint32_t window_seconds   = 0;
+    double   completion_ratio = 0.0;
+    uint32_t ban_duration     = 0;
+
+    MYSQL_BIND r[5];
+    memset(r, 0, sizeof(r));
+
+    r[0].buffer_type = MYSQL_TYPE_TINY;
+    r[0].buffer      = &is_enabled;
+
+    r[1].buffer_type = MYSQL_TYPE_LONG;
+    r[1].buffer      = &threshold;
+    r[1].is_unsigned = 1;
+
+    r[2].buffer_type = MYSQL_TYPE_LONG;
+    r[2].buffer      = &window_seconds;
+    r[2].is_unsigned = 1;
+
+    r[3].buffer_type = MYSQL_TYPE_DOUBLE;
+    r[3].buffer      = &completion_ratio;
+
+    r[4].buffer_type = MYSQL_TYPE_LONG;
+    r[4].buffer      = &ban_duration;
+    r[4].is_unsigned = 1;
+
+    if (mysql_stmt_bind_result(g_stmt_load_config, r) != 0) {
+        db_stmt_perror("load_config bind_result", g_stmt_load_config);
+        mysql_stmt_free_result(g_stmt_load_config);
+        return -1;
+    }
+
+    int rc = mysql_stmt_fetch(g_stmt_load_config);
+    mysql_stmt_free_result(g_stmt_load_config);
+
+    if (rc == MYSQL_NO_DATA)
+        return 0;   /* no row for this module — .conf / default applies */
+
+    if (rc != 0) {
+        db_stmt_perror("load_config fetch", g_stmt_load_config);
+        return -1;
+    }
+
+    /* Overwrite the caller's config struct with DB values. */
+    out->enabled          = (int)is_enabled;
+    out->threshold        = threshold;
+    out->window_seconds   = window_seconds;
+    out->completion_ratio = (float)completion_ratio;
+    out->ban_duration     = ban_duration;
+
+    return 1;   /* row found — caller can log this if desired */
 }
 
 int db_is_connected(void)

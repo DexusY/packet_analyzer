@@ -25,7 +25,9 @@ SRCS     := src/main.c src/parser.c src/capture_impl.c src/attacker_profile.c \
             modules/memcached_amplification/memcached_amplification.c
 OBJS     := $(SRCS:.c=.o)
 
-.PHONY: all clean
+COMPOSE  := docker compose -f ../docker-compose.yml
+
+.PHONY: all clean db-start db-stop run
 
 all: $(TARGET)
 
@@ -37,3 +39,23 @@ $(TARGET): $(OBJS)
 
 clean:
 	rm -f $(OBJS) $(TARGET)
+
+# Start the database container (blocks until MySQL is healthy).
+db-start:
+	$(COMPOSE) up -d --wait db
+
+# Stop and remove the database container (data volume is preserved).
+db-stop:
+	$(COMPOSE) stop db
+
+# Build then run tcpwatch against the local database.
+# Override IFACE to capture on a different interface, e.g.:
+#   make run IFACE=wlan0
+IFACE ?= eno1
+run: all db-start
+	TCPWATCH_DB_HOST=127.0.0.1 \
+	TCPWATCH_DB_PORT=3306 \
+	TCPWATCH_DB_USER=root \
+	TCPWATCH_DB_PASS=rootpassword \
+	TCPWATCH_DB_NAME=tcpwatch_db \
+	sudo -E ./$(TARGET) -i $(IFACE)

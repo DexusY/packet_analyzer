@@ -126,7 +126,18 @@ static int            detector_count = 0;
 static udp_detector_t udp_detectors[MAX_UDP_DETECTORS];
 static int            udp_detector_count = 0;
 
-/* Helper: set hardcoded defaults, then overlay values from config file. */
+/*
+ * Build a detector_config_t using a three-level priority chain:
+ *
+ *   1. Compiled-in defaults   (lowest priority — always applied)
+ *   2. .conf file             (overlay — only if -c was given and section exists)
+ *   3. database attack_config (overlay — only if DB connected and row exists)
+ *
+ * This means the database always wins over the file, but if no DB row
+ * exists for a module the .conf value (or default) is preserved.  On the
+ * very first run — before attack_config is populated — the .conf file
+ * provides all thresholds exactly as before.
+ */
 static detector_config_t make_config(const char *name,
                                      int enabled, uint32_t threshold,
                                      uint32_t window_seconds,
@@ -140,8 +151,17 @@ static detector_config_t make_config(const char *name,
     cfg.completion_ratio = completion_ratio;
     cfg.ban_duration     = ban_duration;
 
-    /* Overlay with values from config file (fields not present stay default) */
+    /* Layer 2: overlay with .conf file (missing keys leave cfg unchanged). */
     config_get(name, &cfg);
+
+    /* Layer 3: overlay with database attack_config (highest priority).
+       db_load_config() is a no-op when the DB is unavailable or the table
+       has no row for this module, so cfg is left intact in those cases. */
+    int db_rc = db_load_config(name, &cfg);
+    if (db_rc == 1)
+        fprintf(stderr, "[config] %-24s loaded from database\n", name);
+    else if (db_rc == 0)
+        fprintf(stderr, "[config] %-24s using file/default (no DB row)\n", name);
 
     return cfg;
 }
