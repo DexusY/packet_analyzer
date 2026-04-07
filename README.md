@@ -334,7 +334,7 @@ At startup tcpwatch prints which source each module used:
 | `xmas_scan` | 20 | 5 | — |
 | `ack_scan` | 20 | 5 | — |
 | `synack_flood` | 200 | 1 | — |
-| `ack_flood` | 200 | 1 | — |
+| `ack_flood` | 1000 | 1 | — |
 | `rst_injection` | 5 | 3 | — |
 | `fin_injection` | 5 | 3 | — |
 | `session_hijack` | 8 (score) | 10 | — |
@@ -473,7 +473,7 @@ typedef struct {
 | `xmas_scan` | src_ip | ≥ 20 unique dst ports with FIN+PSH+URG in 5 s |
 | `ack_scan` | src_ip | ≥ 20 unique dst ports with bare ACK in 5 s |
 | `synack_flood` | dst_ip | ≥ 200 SYN+ACK to same victim in 1 s |
-| `ack_flood` | dst_ip:dst_port | ≥ 200 bare ACK to same endpoint in 1 s |
+| `ack_flood` | dst_ip:dst_port | ≥ 1000 bare ACK to same endpoint in 1 s |
 | `rst_injection` | src→dst:port | ≥ 5 RST on same flow in 3 s |
 | `fin_injection` | src→dst:port | ≥ 5 FIN on same flow in 3 s |
 | `session_hijack` | 4-tuple | suspicion score ≥ 8 in 10 s (TTL shift >10 hops + window shrink + SEQ anomaly) |
@@ -564,13 +564,13 @@ packet_analyzer/
     │   │   ├── Dockerfile      # Kali Linux with nmap, hping3, scapy
     │   │   └── docker-compose.yml
     │   ├── manual/
-    │   │   └── attacks/        # shell scripts — one per attack type + false-positive sims
+    │   │   └── attacks/        # shell scripts — one per attack type + 11 false-positive sims
     │   └── automated/
     │       ├── conftest.py     # pytest fixtures (build, docker env, tcpwatch process)
     │       ├── test_flood_detectors.py
     │       ├── test_scan_detectors.py
     │       ├── test_udp_detectors.py
-    │       └── test_false_positives.py  # regression tests for false-alarm fixes
+    │       └── test_false_positives.py  # false-alarm regression for all 17 detectors
     │
     └── logs/                   # created at runtime (gitignored)
         ├── <interface>.log
@@ -640,7 +640,7 @@ sudo pytest -v
 | `test_flood_detectors.py` | SYN flood, ACK flood, SYN-ACK flood, RST/FIN injection, sockstress, session hijack |
 | `test_scan_detectors.py` | SYN scan, FIN scan, XMAS scan, ACK scan |
 | `test_udp_detectors.py` | UDP flood, UDP port scan, DNS/NTP/SSDP/memcached amplification |
-| `test_false_positives.py` | CDN download, TCP slow-start window growth, TTL jitter — must NOT alert |
+| `test_false_positives.py` | False-alarm regression tests for all 17 detectors — legitimate traffic patterns that must NOT alert (session hijack CDN/slow-start/TTL scenarios; syn_flood high-ACK ratio; fin_scan FIN+ACK vs bare FIN; rst/fin injection below threshold; sockstress low zero-window ratio; UDP flood/scan below threshold; amplification detectors with sub-threshold payloads) |
 
 ---
 

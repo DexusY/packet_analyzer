@@ -2,6 +2,7 @@
 #include "parser.h"
 
 #include <mysql/mysql.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,31 @@ static MYSQL_STMT *g_stmt_load_config    = NULL;
 
 /* Saved config for re-prepare after reconnect [M3]. */
 static db_config_t g_saved_cfg;
+
+/* ------------------------------------------------------------------ */
+/*  Async write queue — workers enqueue, writer thread drains          */
+/* ------------------------------------------------------------------ */
+
+#define DB_QUEUE_CAPACITY 1024   /* must be a power of 2 */
+#define DB_QUEUE_MASK     (DB_QUEUE_CAPACITY - 1)
+
+typedef struct {
+    alert_t       alert;
+    tcp_segment_t seg;
+} db_alert_entry_t;
+
+static struct {
+    db_alert_entry_t entries[DB_QUEUE_CAPACITY];
+    uint32_t         head;       /* producer write index */
+    uint32_t         tail;       /* consumer read index  */
+    uint32_t         count;
+    pthread_mutex_t  lock;
+    pthread_cond_t   not_empty;
+    int              shutdown;
+} g_queue;
+
+static pthread_t g_writer_thread;
+static int       g_writer_running = 0;
 
 /* In-process cache: attack type name -> id.
    Populated once during db_init() from the attack_types table. */
@@ -330,6 +356,19 @@ int db_init(const db_config_t *cfg)
         return -1;
     }
 
+    /* Start the async writer thread. */
+    memset(&g_queue, 0, sizeof(g_queue));
+    pthread_mutex_init(&g_queue.lock, NULL);
+    pthread_cond_init(&g_queue.not_empty, NULL);
+    if (pthread_create(&g_writer_thread, NULL, db_writer_loop, NULL) == 0) {
+        g_writer_running = 1;
+    } else {
+        fprintf(stderr, "[db_logger] warning: could not start writer thread, "
+                "alerts will be dropped\n");
+        pthread_mutex_destroy(&g_queue.lock);
+        pthread_cond_destroy(&g_queue.not_empty);
+    }
+
     fprintf(stderr, "[db_logger] connected to %s:%u/%s  (%d attack types cached)\n",
             cfg->host, cfg->port, cfg->database, g_at_count);
     return 0;
@@ -413,9 +452,9 @@ void db_session_stop(uint64_t session_id, uint64_t total_frames,
     }
 }
 
-int db_log_alert(const alert_t *alert, const tcp_segment_t *seg)
+/* Performs the actual MySQL writes — called only from the writer thread. */
+static int do_log_alert(const alert_t *alert, const tcp_segment_t *seg)
 {
-    /* [H3] Guard all required state — safe to call when DB is not initialized. */
     if (!g_conn || !g_stmt_upsert_profile || !g_stmt_insert_event)
         return -1;
     if (!alert || !seg) return -1;
@@ -542,6 +581,62 @@ int db_log_alert(const alert_t *alert, const tcp_segment_t *seg)
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/*  DB writer thread                                                   */
+/* ------------------------------------------------------------------ */
+
+static void *db_writer_loop(void *arg)
+{
+    (void)arg;
+    mysql_thread_init();
+
+    for (;;) {
+        pthread_mutex_lock(&g_queue.lock);
+
+        while (g_queue.count == 0 && !g_queue.shutdown)
+            pthread_cond_wait(&g_queue.not_empty, &g_queue.lock);
+
+        /* Exit only when the queue is fully drained AND shutdown is set. */
+        if (g_queue.count == 0) {
+            pthread_mutex_unlock(&g_queue.lock);
+            break;
+        }
+
+        db_alert_entry_t e = g_queue.entries[g_queue.tail & DB_QUEUE_MASK];
+        g_queue.tail++;
+        g_queue.count--;
+        pthread_mutex_unlock(&g_queue.lock);
+
+        do_log_alert(&e.alert, &e.seg);
+    }
+
+    mysql_thread_end();
+    return NULL;
+}
+
+/* Public enqueue — non-blocking, safe to call from any worker thread. */
+int db_log_alert(const alert_t *alert, const tcp_segment_t *seg)
+{
+    if (!g_writer_running) return -1;
+    if (!alert || !seg)   return -1;
+
+    pthread_mutex_lock(&g_queue.lock);
+
+    if (g_queue.count >= DB_QUEUE_CAPACITY) {
+        pthread_mutex_unlock(&g_queue.lock);
+        return -1;   /* queue full — drop alert rather than stall capture */
+    }
+
+    db_alert_entry_t *slot = &g_queue.entries[g_queue.head & DB_QUEUE_MASK];
+    slot->alert = *alert;
+    slot->seg   = *seg;
+    g_queue.head++;
+    g_queue.count++;
+    pthread_cond_signal(&g_queue.not_empty);
+    pthread_mutex_unlock(&g_queue.lock);
+    return 0;
+}
+
 int db_load_config(const char *module_name, detector_config_t *out)
 {
     if (!g_conn || !g_stmt_load_config) return -1;
@@ -636,6 +731,22 @@ int db_is_connected(void)
 
 void db_close(void)
 {
+    /* Signal the writer thread to drain remaining entries and exit,
+       then wait for it before closing prepared statements and the
+       connection (the thread still needs both until it exits). */
+    if (g_writer_running) {
+        pthread_mutex_lock(&g_queue.lock);
+        g_queue.shutdown = 1;
+        pthread_cond_signal(&g_queue.not_empty);
+        pthread_mutex_unlock(&g_queue.lock);
+
+        pthread_join(g_writer_thread, NULL);
+        g_writer_running = 0;
+
+        pthread_mutex_destroy(&g_queue.lock);
+        pthread_cond_destroy(&g_queue.not_empty);
+    }
+
     close_stmts();
 
     if (g_conn) {

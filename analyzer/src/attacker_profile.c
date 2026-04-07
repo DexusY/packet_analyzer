@@ -2,6 +2,7 @@
 #include "parser.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -154,6 +155,7 @@ static void classify_ip(attacker_profile_t *p)
 /* ------------------------------------------------------------------ */
 
 static attacker_profile_t profiles[AP_MAX_PROFILES];
+static pthread_mutex_t    ap_lock;
 
 static uint32_t ip_hash(uint32_t ip)
 {
@@ -240,14 +242,17 @@ static void record_attack_type(attacker_profile_t *p, const char *module, time_t
 void ap_init(void)
 {
     memset(profiles, 0, sizeof(profiles));
+    pthread_mutex_init(&ap_lock, NULL);
 }
 
 void ap_feed_packet(const tcp_segment_t *seg)
 {
-    attacker_profile_t *p = profile_find_or_create(seg->src_ip);
-    if (!p) return;
-
     time_t now = time(NULL);
+
+    pthread_mutex_lock(&ap_lock);
+
+    attacker_profile_t *p = profile_find_or_create(seg->src_ip);
+    if (!p) { pthread_mutex_unlock(&ap_lock); return; }
 
     p->total_packets++;
     if (p->first_seen == 0) p->first_seen = now;
@@ -260,6 +265,8 @@ void ap_feed_packet(const tcp_segment_t *seg)
         p->window_size  = seg->window_size;
         fingerprint_os(p);
     }
+
+    pthread_mutex_unlock(&ap_lock);
 }
 
 void ap_record_alert(const alert_t *alert, const tcp_segment_t *seg)
@@ -267,10 +274,12 @@ void ap_record_alert(const alert_t *alert, const tcp_segment_t *seg)
     uint32_t ip = alert->src_ip;
     if (ip == 0) ip = seg->src_ip;
 
-    attacker_profile_t *p = profile_find_or_create(ip);
-    if (!p) return;
-
     time_t now = time(NULL);
+
+    pthread_mutex_lock(&ap_lock);
+
+    attacker_profile_t *p = profile_find_or_create(ip);
+    if (!p) { pthread_mutex_unlock(&ap_lock); return; }
 
     p->total_alerts++;
     if (p->first_seen == 0) p->first_seen = now;
@@ -288,6 +297,8 @@ void ap_record_alert(const alert_t *alert, const tcp_segment_t *seg)
 
     record_attack_type(p, alert->module, now);
     record_target(p, alert->dst_port);
+
+    pthread_mutex_unlock(&ap_lock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -478,21 +489,33 @@ void ap_dump_all(void)
     mkdir("logs", 0755);
     mkdir("logs/ip", 0755);
 
-    int dumped = 0;
+    /* Take a snapshot of every profile that has alerts so we can release
+       the lock before doing the blocking DNS lookups and file writes. */
+    static attacker_profile_t snapshot[AP_MAX_PROFILES];
+    int snap_count = 0;
+
+    pthread_mutex_lock(&ap_lock);
     for (uint32_t i = 0; i < AP_MAX_PROFILES; i++) {
-        if (!profiles[i].occupied) continue;
-        if (profiles[i].total_alerts == 0) continue;   /* only dump attackers */
-        resolve_rdns(&profiles[i]);
-        dump_one(&profiles[i]);
-        dumped++;
+        if (!profiles[i].occupied)      continue;
+        if (profiles[i].total_alerts == 0) continue;
+        snapshot[snap_count++] = profiles[i];
+    }
+    pthread_mutex_unlock(&ap_lock);
+
+    for (int i = 0; i < snap_count; i++) {
+        resolve_rdns(&snapshot[i]);
+        dump_one(&snapshot[i]);
     }
 
-    if (dumped > 0) {
-        printf("[tcpwatch] wrote %d attacker profile(s) to logs/ip/\n", dumped);
+    if (snap_count > 0) {
+        printf("[tcpwatch] wrote %d attacker profile(s) to logs/ip/\n", snap_count);
     }
 }
 
 void ap_cleanup(void)
 {
+    pthread_mutex_lock(&ap_lock);
     memset(profiles, 0, sizeof(profiles));
+    pthread_mutex_unlock(&ap_lock);
+    pthread_mutex_destroy(&ap_lock);
 }

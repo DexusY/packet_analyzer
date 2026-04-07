@@ -1,127 +1,64 @@
 
 
+  ---
+  Non-critical but notable
 
-  1. Database Schema (database/init.sql) - Fixed & Extended                                                                                                                                                                                                                                                                     
-                                                           
-  Fixes applied to your original schema:                                                                                                                                                                                                                                                                                        
-  - INET -> VARCHAR(45) (MySQL doesn't have INET)                                                                                                                                                                                                                                                                             
-  - JSONB -> JSON (MySQL uses JSON, not JSONB)                                                                                                                                                                                                                                                                                  
-  - SERIAL -> explicit BIGINT UNSIGNED NOT NULL AUTO_INCREMENT
-  - FK typo: attack_types vs attacks_types -> consistently attack_types                                                                                                                                                                                                                                                         
-  - Missing semicolons added                                                                                                                                                                                                                                                                                                    
-  - DECIMAL(3,2) -> DECIMAL(5,4) (0.2000 needs 4 decimal places)                                                                                                                                                                                                                                                                
-                                                                                                                                                                                                                                                                                                                                
-  Tables:                                                                                                                                                                                                                                                                                                                       
-                                                                                                                                                                                                                                                                                                                                
-  ┌───────────────────┬────────────────────────────────────────────────────────────┐                                                                                                                                                                                                                                            
-  │       Table       │                          Purpose                           │                                                                                                                                                                                                                                            
-  ├───────────────────┼────────────────────────────────────────────────────────────┤
-  │ attack_types      │ Registry of detector modules (seeded by sensor)            │                                                                                                                                                                                                                                            
-  ├───────────────────┼────────────────────────────────────────────────────────────┤                                                                                                                                                                                                                                          
-  │ attack_config     │ Per-detector thresholds (replaces thresholds.conf)         │                                                                                                                                                                                                                                            
-  ├───────────────────┼────────────────────────────────────────────────────────────┤                                                                                                                                                                                                                                            
-  │ attacker_profiles │ Per-IP intelligence, UPSERT on (source_ip, attack_type_id) │                                                                                                                                                                                                                                            
-  ├───────────────────┼────────────────────────────────────────────────────────────┤                                                                                                                                                                                                                                            
-  │ attack_events     │ Individual alert events (time-series core)                 │                                                                                                                                                                                                                                          
-  ├───────────────────┼────────────────────────────────────────────────────────────┤                                                                                                                                                                                                                                            
-  │ sensor_sessions   │ NEW - sensor uptime tracking                               │                                                                                                                                                                                                                                          
-  ├───────────────────┼────────────────────────────────────────────────────────────┤                                                                                                                                                                                                                                            
-  │ ban_list          │ NEW - prepared for Phase 4 response layer                  │                                                                                                                                                                                                                                          
-  └───────────────────┴────────────────────────────────────────────────────────────┘                                                                                                                                                                                                                                            
-                                                                                                                                                                                                                                                                                                                              
-  2. C Implementation (db_logger.c / db_logger.h)                                                                                                                                                                                                                                                                               
-                                                                                                                                                                                                                                                                                                                              
-  - Thread-safe: All calls happen under the existing process_lock — no new mutexes needed                                                                                                                                                                                                                                       
-  - Prepared statements (MYSQL_STMT) for all DML operations                                                                                                                                                                                                                                                                   
-  - Connection lifecycle: db_init() on startup, db_close() on shutdown                                                                                                                                                                                                                                                          
-  - Graceful degradation: If DB is unreachable, sensor continues with file-only logging                                                                                                                                                                                                                                         
-  - Reconnect-safe: Detects transparent reconnects via thread-id change, re-prepares all statements                                                                                                                                                                                                                             
-  - Config via env vars: TCPWATCH_DB_HOST, TCPWATCH_DB_PORT, TCPWATCH_DB_USER, TCPWATCH_DB_PASS, TCPWATCH_DB_NAME                                                                                                                                                                                                               
-                                                                                                                                                                                                                                                                                                                                
-  3. Integration Points                                                                                                                                                                                                                                                                                                         
-                                                                                                                                                                                                                                                                                                                                
-  - main.c: DB init after config load, session start/stop lifecycle, env var parsing                                                                                                                                                                                                                                            
-  - worker_pool.c: db_log_alert() called right after ap_record_alert() (best-effort, non-blocking to file logging)
-  - docker-compose.yml: Health check on DB, env vars passed to sensor, 127.0.0.1 since sensor uses network_mode: host                                                                                                                                                                                                           
-  - Dockerfile: Added libmysqlclient-dev (build) and libmariadb3 (runtime)                                                                                                                                                                                                                                                      
-  - Makefile: Uses mysql_config --cflags/--libs for portability                                                                                                                                                                                                                                                                 
-                                                                                                                                                                                                                                                                                                                                
-  4. Review Findings Fixed                                                                                                                                                                                                                                                                                                      
-                                                                                                                                                                                                                                                                                                                                
-  ┌─────┬──────────┬─────────────────────────────────────────────────────────────────────────────────┐                                                                                                                                                                                                                          
-  │ ID  │ Severity │                                       Fix                                       │
-  ├─────┼──────────┼─────────────────────────────────────────────────────────────────────────────────┤                                                                                                                                                                                                                          
-  │ C1  │ CRITICAL │ Replaced my_bool with unsigned int for MySQL 8.0 portability                    │                                                                                                                                                                                                                        
-  ├─────┼──────────┼─────────────────────────────────────────────────────────────────────────────────┤
-  │ H1  │ HIGH     │ Pre-prepared g_stmt_get_profile — eliminates per-alert prepare/close round-trip │                                                                                                                                                                                                                          
-  ├─────┼──────────┼─────────────────────────────────────────────────────────────────────────────────┤                                                                                                                                                                                                                          
-  │ H3  │ HIGH     │ Added NULL guards for all stmt pointers in db_log_alert()                       │                                                                                                                                                                                                                          
-  ├─────┼──────────┼─────────────────────────────────────────────────────────────────────────────────┤                                                                                                                                                                                                                          
-  │ M1  │ MEDIUM   │ Save ring.drops before ring_destroy() to avoid use-after-free                   │                                                                                                                                                                                                                        
-  ├─────┼──────────┼─────────────────────────────────────────────────────────────────────────────────┤                                                                                                                                                                                                                          
-  │ M3  │ MEDIUM   │ db_ensure_connection() detects reconnect via thread-id delta and re-prepares    │                                                                                                                                                                                                                        
-  ├─────┼──────────┼─────────────────────────────────────────────────────────────────────────────────┤                                                                                                                                                                                                                          
-  │ L5  │ LOW      │ db_perror() now guards against NULL g_conn                                      │                                                                                                                                                                                                                        
-  └─────┴──────────┴─────────────────────────────────────────────────────────────────────────────────┘                                                                                                                                                                                                                          
-                                                                                                                                                                                                                                                                                                                              
-  5. Architecture Suggestions                                                                                                                                                                                                                                                                                                   
-                                                                                                                                                                                                                                                                                                                              
-  A. Config table (attack_config) — Already in the schema. Your FastAPI backend can read/write this table, and you can extend the sensor to load config from DB instead of .conf file at startup. Add a version or updated_at column if you want the sensor to hot-reload via SIGHUP.                                           
-                                                                                                                                                                                                                                                                                                                              
-  B. sensor_sessions table — Tracks when each sensor instance starts/stops, which interface it monitors, worker count, and frame/drop/alert counters. Essential for:                                                                                                                                                            
-  - Uptime dashboards in FastAPI                                                                                                                                                                                                                                                                                              
-  - Gap analysis (detecting periods with no sensor coverage)                                                                                                                                                                                                                                                                    
-  - Correlating alert spikes with sensor restarts                                                                                                                                                                                                                                                                             
-                                                                                                                                                                                                                                                                                                                                
-  C. ban_list table — Prepared for Phase 4 (response layer). Both the sensor and FastAPI can manage bans. The created_by column distinguishes automated bans from manual operator bans. The expires_at + is_active pattern supports both time-based expiry and manual un-banning.                                             
-                                                                                                                                                                                                                                                                                                                                
-  D. Partitioning attack_events — For production with high alert volume, partition by RANGE on created_at (monthly). This gives you:                                                                                                                                                                                            
-  - Fast range queries for the dashboard (WHERE created_at BETWEEN ...)                                                                                                                                                                                                                                                         
-  - Easy data retention (just ALTER TABLE DROP PARTITION)                                                                                                                                                                                                                                                                       
-  - Parallel query execution across partitions       
+  ┌─────────────────┬────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+  │      Area       │                                                                             Issue                                                                              │
+  ├─────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ config_parser.c │ Silently ignores unknown keys/sections — operator typos go undetected                                                                                          │
+  ├─────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ init.sql        │ Schema has a comment saying attack_events is partitioned by month — it isn't                                                                                   │
+  ├─────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ db_logger.c     │ If a new detector name isn't in the attack_types seed table, alerts for it silently disappear                                                                  │
+  ├─────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ Detectors (all) │ Once threshold is crossed, every subsequent packet in the window fires an alert — backend will see hundreds of duplicate alerts per second under active attack │
+  ├─────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ Makefile        │ No header dependency tracking (-MMD -MP) — header changes require manual make clean                                                                            │
+  ├─────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ main.c          │ MAX_DETECTORS=16 hardcoded — silently drops a 17th+ detector if ever added                                                                                     │
+  └─────────────────┴────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
 
+  Backend recommendation
 
+  Yes, start FastAPI — but fix the 3 critical issues first. They take 1–2 days total and the backend will be broken without them.
 
-  Core Infrastructure
+  Why FastAPI is the right choice for this project
 
-  - parser.h — Added udp_header_t (8-byte packed struct), udp_segment_t (parsed datagram in host order), and parser_parse_udp() declaration
-  - parser.c — Implemented parser_parse_udp() with proper UDP length validation to avoid Ethernet padding inflation (caught by code review)
-  - detector.h — Added udp_detector_t interface (mirrors detector_t but takes udp_segment_t*)
+  The natural backend for a C sensor writing to MySQL is a lightweight Python API that sits between the database and the browser. FastAPI specifically:
 
-  6 New UDP Detector Modules
+  - Connects cleanly to MySQL via SQLAlchemy 2.0 async (or aiomysql directly)
+  - Pydantic models map directly to your existing schema tables (AlertEvent, AttackerProfile, SensorSession)
+  - FastAPI-Users or basic JWT handles auth for the management panel
+  - WebSocket support built in — stream real-time alerts from attack_events to a browser dashboard without polling
+  - Generates OpenAPI docs automatically — good for the resume (shows API-first thinking)
+  - The attack_config table was designed exactly so a REST API can push threshold overrides without touching the C code
 
-  ┌─────────────────────────┬──────────────────────────────────┬─────────────────┬──────────────────────────────────────────────────────────────┐
-  │         Module          │               Dir                │       Key       │                       Detection Logic                        │
-  ├─────────────────────────┼──────────────────────────────────┼─────────────────┼──────────────────────────────────────────────────────────────┤
-  │ udp_flood               │ modules/udp_flood/               │ dst_ip:dst_port │ >= 500 UDP packets to same endpoint in 1s                    │
-  ├─────────────────────────┼──────────────────────────────────┼─────────────────┼──────────────────────────────────────────────────────────────┤
-  │ udp_port_scan           │ modules/udp_port_scan/           │ src_ip          │ >= 20 unique dst ports (65536-bit bitset) in 5s              │
-  ├─────────────────────────┼──────────────────────────────────┼─────────────────┼──────────────────────────────────────────────────────────────┤
-  │ dns_amplification       │ modules/dns_amplification/       │ dst_ip          │ >= 100 DNS responses (src:53, payload >= 64B) in 1s          │
-  ├─────────────────────────┼──────────────────────────────────┼─────────────────┼──────────────────────────────────────────────────────────────┤
-  │ ntp_amplification       │ modules/ntp_amplification/       │ dst_ip          │ >= 100 NTP responses (src:123, payload >= 100B) in 1s        │
-  ├─────────────────────────┼──────────────────────────────────┼─────────────────┼──────────────────────────────────────────────────────────────┤
-  │ ssdp_reflection         │ modules/ssdp_reflection/         │ dst_ip          │ >= 100 SSDP responses (src:1900, payload >= 100B) in 1s      │
-  ├─────────────────────────┼──────────────────────────────────┼─────────────────┼──────────────────────────────────────────────────────────────┤
-  │ memcached_amplification │ modules/memcached_amplification/ │ dst_ip          │ >= 50 memcached responses (src:11211, payload >= 100B) in 1s │
-  └─────────────────────────┴──────────────────────────────────┴─────────────────┴──────────────────────────────────────────────────────────────┘
+  For graphs: return data from FastAPI and render in the browser. The standard stack is Chart.js (simple, no build step) or Recharts (if you go React). FastAPI returns JSON; the frontend renders it. No need for a Python graphing library server-side.
 
-  Pipeline Integration
+  Suggested backend scope for the resume
 
-  - worker_pool.h/c — Extended context to hold udp_detector_t array; worker tries TCP parse first, then UDP; UDP packets fed through UDP detectors with a tcp_segment_t compatibility shim for profiling/logging; verbose mode prints [UDP] for UDP packets
-  - main.c — Includes all 6 UDP headers, registers UDP detectors with configurable thresholds, cleanup loop covers UDP detectors
+  FastAPI backend
+  ├── GET  /alerts               # paginated, filterable by level/module/IP/time
+  ├── GET  /alerts/stats         # counts by module, level, time-series for graphs
+  ├── GET  /attackers            # attacker_profiles table with aggregated stats
+  ├── GET  /attackers/{ip}       # single profile with full timeline
+  ├── GET  /sessions             # sensor_sessions (uptime, frame/drop counters)
+  ├── GET  /config               # current attack_config rows
+  ├── PUT  /config/{module}      # write to attack_config → picked up on next restart
+  ├── GET  /ban-list             # ban_list table
+  ├── POST /ban-list             # manual ban
+  ├── DELETE /ban-list/{ip}      # unban
+  └── WS   /stream               # real-time alert stream via WebSocket
 
-  Build System
+  This is exactly the scope that ties all three project phases together (sensor → database → management API) and tells a coherent story on a resume.
 
-  - Makefile — Added all 6 .c files to SRCS
-  - compile_commands.json — Added 6 IntelliSense entries
+  Suggested fix order before starting
 
-  Tests
+  1. Fix frame counter in main.c (db_session_stop) — 30 min
+  2. Add spinlock to attacker_profile.c profile updates — 1 hr
+  3. Move db_log_alert() to a dedicated writer thread — half a day
+  4. Add PARTITION BY RANGE to attack_events in init.sql (optional but shows DB knowledge) — 1 hr
 
-  - test/automated/test_udp_detectors.py — 6 pytest integration test classes
-  - test/manual/attacks/ — 6 attack simulation scripts (hping3 for flood, nmap for scan, scapy for amplification attacks)
-
-  Code Review Fix
-
-  - Fixed parser_parse_udp() to use the UDP header's length field when computing payload size, preventing Ethernet padding bytes from inflating payload_len (which would cause false positives in amplification detectors).                                                                                                                                                                                                                                                                  
+  After those four, the data layer is trustworthy and the backend can be built cleanly.

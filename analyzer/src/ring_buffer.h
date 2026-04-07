@@ -21,6 +21,7 @@ typedef struct {
     uint32_t        tail;        /* next read position (consumers) */
     uint32_t        count;       /* current number of items */
     uint32_t        drops;       /* frames dropped when buffer was full */
+    uint64_t        pushed;      /* total frames offered to the ring (including drops) */
     pthread_mutex_t lock;
     pthread_cond_t  not_empty;
     int             shutdown;    /* set to 1 to wake all consumers for exit */

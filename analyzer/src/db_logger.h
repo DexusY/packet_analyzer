@@ -8,14 +8,18 @@
 /*
  * db_logger — MySQL database logging module for tcpwatch.
  *
- * Thread safety: all public functions assume the caller holds an external
- * lock (the worker pool's process_lock).  Internally there is no mutex.
+ * Thread safety: db_log_alert() is safe to call from any thread concurrently.
+ * It enqueues the alert into a bounded lock-protected queue and returns
+ * immediately without touching MySQL.  A dedicated writer thread drains the
+ * queue and performs all MySQL I/O.  All other public functions (db_init,
+ * db_session_start/stop, db_close, db_load_config) must be called only from
+ * the main thread (before workers start or after they stop).
  *
  * Lifecycle:
- *   main()        →  db_init()           connect + ensure schema + prepare stmts
- *   worker_entry  →  db_log_alert()      insert alert event (under process_lock)
+ *   main()        →  db_init()           connect + prepare stmts + start writer thread
+ *   worker_entry  →  db_log_alert()      enqueue alert (non-blocking, lock-free fast path)
  *   main()        →  db_session_stop()   update sensor session row
- *   main()        →  db_close()          close stmts + connection
+ *   main()        →  db_close()          drain queue + join writer thread + close connection
  */
 
 /* Database connection parameters. */

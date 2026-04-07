@@ -14,6 +14,7 @@ int ring_init(ring_buffer_t *rb)
     rb->tail     = 0;
     rb->count    = 0;
     rb->drops    = 0;
+    rb->pushed   = 0;
     rb->shutdown = 0;
 
     if (pthread_mutex_init(&rb->lock, NULL) != 0) {
@@ -48,6 +49,8 @@ int ring_push(ring_buffer_t *rb, const uint8_t *data, size_t len)
     if (len > RING_SLOT_SIZE) len = RING_SLOT_SIZE;
 
     pthread_mutex_lock(&rb->lock);
+
+    rb->pushed++;
 
     if (rb->count == RING_CAPACITY) {
         /* Ring full — drop the frame so the producer never stalls. */

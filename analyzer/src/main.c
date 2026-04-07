@@ -540,7 +540,8 @@ int main(int argc, char *argv[])
     worker_pool_stop(&pool);
 
     /* [M1] Save counters before destroying the ring buffer. */
-    uint64_t saved_drops = (uint64_t)ring.drops;
+    uint64_t saved_frames = ring.pushed;
+    uint64_t saved_drops  = (uint64_t)ring.drops;
 
     if (saved_drops > 0) {
         if (!cfg.quiet)
@@ -565,8 +566,7 @@ int main(int argc, char *argv[])
 
     /* Finalise the database session and disconnect. */
     if (db_ok && session_id > 0) {
-        db_session_stop(session_id, 0 /* TODO: wire frame counters */,
-                        saved_drops, 0);
+        db_session_stop(session_id, saved_frames, saved_drops, 0);
     }
     db_close();
 
