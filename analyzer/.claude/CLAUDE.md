@@ -195,8 +195,8 @@ typedef struct {
 | `ack_scan` | Scan | src_ip | >= 20 unique dst ports with bare ACK in 5s |
 | `synack_flood` | Flood | dst_ip | >= 200 SYN+ACK to same victim in 1s |
 | `ack_flood` | Flood | dst_ip:dst_port | >= 200 bare ACK to same endpoint in 1s |
-| `rst_injection` | Injection | src→dst:port | >= 5 RST to same connection in 3s |
-| `fin_injection` | Injection | src→dst:port | >= 5 FIN to same connection in 3s |
+| `rst_injection` | Injection | full 4-tuple | >= 5 RST to same connection in 3s |
+| `fin_injection` | Injection | full 4-tuple | >= 5 FIN to same connection in 3s |
 | `session_hijack` | Hijack | full 4-tuple | suspicion score >= 8 in 10s |
 | `sockstress` | Flood | src→dst:port | >= 20 zero-window ACK AND >= 80% ratio in 5s |
 
@@ -523,12 +523,23 @@ Both match `flags == TCP_ACK`. The difference:
 - `fin_scan` uses `flags == TCP_FIN` (exact match — bare FIN only)
 - `fin_injection` uses `flags & TCP_FIN` (bitmask — FIN+ACK also matches)
 
-### 7. Session hijack — TTL and window thresholds after false-alarm fix
+### 7. Session hijack — TTL and window/SEQ thresholds after false-alarm fixes
 
 `TTL_SHIFT_MAX` is **10** (not 3). CDN/anycast routing shifts TTL by up to
 10 hops legitimately. Window shift only fires on **shrinkage** (new window
 < base / 4), not growth — TCP slow-start legitimately grows the window 4–10×.
-Do not tighten these values without testing against real CDN download traffic.
+
+Both `WEIGHT_WIN_SHIFT` and `WEIGHT_SEQ_BACKWARD` are now **gated on
+`ttl_shifts > 0`**: neither contributes to the suspicion score unless a TTL
+shift has already been seen on the same flow. Reason: without a TTL change
+there is no evidence the packet came from a different host. Backward SEQ
+alone is almost always a TCP retransmission; window oscillation alone is
+normal on active TLS connections. Only `WEIGHT_SEQ_FAR_AHEAD` (SEQ jump
+> 200 KB forward) remains unguarded — retransmissions go backward, not
+far forward, so that signal doesn't suffer from the same ambiguity.
+
+Do not remove the TTL guards without testing against real CDN download traffic
+and connections with packet loss.
 
 ### 8. UDP payload length — use UDP header, not IP total length
 
@@ -569,3 +580,13 @@ load, increase `*_TABLE_SIZE` (must be power of 2).
 
 An attack that starts at the very end of a window may not reach the threshold
 before the window resets. By design — set thresholds conservatively.
+
+### 15. rst_injection / fin_injection require a full 4-tuple key
+
+Both detectors key on `(src_ip, src_port, dst_ip, dst_port)`. Using only a
+3-tuple `(src_ip, dst_ip, dst_port)` (i.e. omitting `src_port`) merges all
+connections from one host to the same server:port into a single counter.
+A browser closing 5 HTTPS connections each with one RST would reach the
+default threshold of 5 and produce a false alarm.
+`src_port` must be part of the key — the hash uses `flow_hash4` from
+`hash_utils.h` for this reason.

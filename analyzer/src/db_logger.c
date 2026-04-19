@@ -308,6 +308,9 @@ static uint64_t get_profile_id(const char *src_ip, uint32_t attack_type_id)
 }
 
 /* ------------------------------------------------------------------ */
+/* forward declaration — defined later in this file */
+static void *db_writer_loop(void *arg);
+
 /*  Public API                                                         */
 /* ------------------------------------------------------------------ */
 

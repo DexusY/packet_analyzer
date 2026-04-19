@@ -106,7 +106,13 @@ static int ups_feed(const udp_segment_t *seg, alert_t *out)
     }
 
     entry->pkt_count++;
-    port_set_add(entry->port_set, seg->dst_port, &entry->unique_ports);
+    /*
+     * Only count probes at well-known service ports (< 1024).
+     * QUIC/HTTP3 servers respond to client ephemeral ports (>= 32768),
+     * which would otherwise look like a port scan of our machine.
+     */
+    if (seg->dst_port < 1024)
+        port_set_add(entry->port_set, seg->dst_port, &entry->unique_ports);
 
     return evaluate(entry, out);
 }

@@ -211,33 +211,41 @@ static int sh_feed(const tcp_segment_t *seg, alert_t *out)
         e->anomaly_count++;
     }
 
-    /* 2. Window size shift — only flag unexpected shrinkage.
-     * TCP slow-start and receiver-side window scaling legitimately cause
-     * the advertised window to GROW throughout a connection; flagging growth
-     * produces false alarms on any large download (CDN, apt, etc.).
-     * An attacker injecting packets with a fresh TCP stack will typically
-     * advertise a MUCH SMALLER window than the established baseline. */
+    /* 2. Window size shift — only flag unexpected shrinkage against the
+     * initial established baseline.  base_window is set once and kept
+     * stable so that normal TCP slow-start growth followed by a return
+     * to a lower steady-state does not look like a suspicious shrink.
+     * An attacker injecting packets with a fresh TCP stack will advertise
+     * a window far smaller than what the original host established. */
     if (e->base_window > 0 && seg->window_size > 0) {
         if (seg->window_size < e->base_window / WIN_SHIFT_RATIO) {
-            e->suspicion += WEIGHT_WIN_SHIFT;
             e->win_shifts++;
             e->anomaly_count++;
+            /* Window oscillation is normal on active TLS connections.
+             * Only add to score when a TTL shift is also present —
+             * TTL shifts confirm the packets are coming from a
+             * different network path, which is the key indicator of
+             * a hijacker.  SEQ anomalies alone (retransmissions) are
+             * not sufficient corroboration. */
+            if (e->ttl_shifts > 0)
+                e->suspicion += WEIGHT_WIN_SHIFT;
         }
-        /* Track the high-water mark so future growth is not re-evaluated
-           against a stale smaller value. */
-        if (seg->window_size > e->base_window)
-            e->base_window = seg->window_size;
     }
 
     /* 3. Sequence number anomalies */
     uint32_t seg_end = seg->seq_num + seg->payload_len;
 
-    if (seg->payload_len > 0 || (seg->flags & TCP_ACK)) {
-        /* 3a. SEQ went backwards (retransmit-like from hijacker) */
+    if (seg->payload_len > 0) {
+        /* 3a. SEQ went backwards (retransmit-like from hijacker).
+         * Require TTL-shift corroboration — without it a backward SEQ is
+         * almost certainly a normal TCP retransmission, which is
+         * indistinguishable at this layer.  Real hijackers arrive from a
+         * different network path and will show a TTL change first. */
         if (seq_before(seg_end, e->seq_high) && e->seq_high - seg_end > 1) {
-            e->suspicion += WEIGHT_SEQ_BACKWARD;
             e->seq_anomalies++;
             e->anomaly_count++;
+            if (e->ttl_shifts > 0)
+                e->suspicion += WEIGHT_SEQ_BACKWARD;
         }
         /* 3b. SEQ jumped far ahead (skipped a huge range) */
         else if (seq_before(e->seq_high, seg->seq_num) &&

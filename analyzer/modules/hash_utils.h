@@ -29,6 +29,21 @@ static inline uint32_t flow_hash(uint32_t src, uint32_t dst, uint16_t port)
     return (uint32_t)v;
 }
 
+/* Hash a full 4-tuple flow key (src IP, src port, dst IP, dst port).
+   Use this when the source port is part of the connection identity. */
+static inline uint32_t flow_hash4(uint32_t src_ip, uint16_t src_port,
+                                   uint32_t dst_ip, uint16_t dst_port)
+{
+    uint64_t v = ((uint64_t)src_ip   * 2654435761ULL) ^
+                 ((uint64_t)src_port * 40499ULL)       ^
+                 ((uint64_t)dst_ip   * 2246822519ULL)  ^
+                 ((uint64_t)dst_port * 65537ULL);
+    v = (v ^ (v >> 16)) * 0x45d9f3bULL;
+    v = (v ^ (v >> 16)) * 0x45d9f3bULL;
+    v =  v ^ (v >> 16);
+    return (uint32_t)v;
+}
+
 /* Add a port to a 65536-bit bitset; increment *unique if not already set. */
 static inline void port_set_add(uint8_t *set, uint16_t port, uint32_t *unique)
 {

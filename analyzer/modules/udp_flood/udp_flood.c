@@ -15,6 +15,7 @@
 
 #define UF_TABLE_SIZE 4096
 #define UF_TABLE_MASK (UF_TABLE_SIZE - 1)
+#define UF_MAX_SRCS   16   /* unique source IPs tracked per dst endpoint */
 
 typedef struct {
     uint32_t ip;
@@ -25,6 +26,8 @@ typedef struct {
     uf_key_t key;
     uint32_t pkt_count;
     uint64_t byte_count;
+    uint32_t src_ips[UF_MAX_SRCS];
+    uint8_t  src_ip_count;
     time_t   window_start;
     int      occupied;
 } uf_entry_t;
@@ -69,6 +72,14 @@ static int evaluate(uf_key_t key, const uf_entry_t *entry, alert_t *out)
 {
     if (entry->pkt_count < uf_cfg.threshold) return 0;
 
+    /*
+     * Suppress single-source traffic below 5× threshold.
+     * Legitimate UDP streams (QUIC/video) arrive from 1–2 servers.
+     * Real floods involve many sources (botnet/spoofed) or extreme rates.
+     */
+    if (entry->src_ip_count < 2 &&
+        entry->pkt_count < uf_cfg.threshold * 5) return 0;
+
     alert_level_t level;
     if (entry->pkt_count > uf_cfg.threshold * 10)     level = ALERT_CRITICAL;
     else if (entry->pkt_count > uf_cfg.threshold * 4) level = ALERT_HIGH;
@@ -79,13 +90,15 @@ static int evaluate(uf_key_t key, const uf_entry_t *entry, alert_t *out)
     out->module   = "udp_flood";
     out->dst_ip   = key.ip;
     out->dst_port = key.port;
-    out->src_ip   = 0;
+    /* single known source reported; 0 when multiple/spoofed sources */
+    out->src_ip   = (entry->src_ip_count == 1) ? entry->src_ips[0] : 0;
 
     snprintf(out->description, sizeof(out->description),
              "UDP flood detected: %u packets, %lu bytes "
-             "in %us window (threshold=%u)",
+             "in %us window (threshold=%u, sources=%u)",
              entry->pkt_count, (unsigned long)entry->byte_count,
-             uf_cfg.window_seconds, uf_cfg.threshold);
+             uf_cfg.window_seconds, uf_cfg.threshold,
+             entry->src_ip_count);
 
     return 1;
 }
@@ -123,6 +136,16 @@ static int uf_feed(const udp_segment_t *seg, alert_t *out)
 
     entry->pkt_count++;
     entry->byte_count += seg->payload_len;
+
+    /* track unique source IPs (capped at UF_MAX_SRCS) */
+    if (entry->src_ip_count < UF_MAX_SRCS) {
+        int found = 0;
+        for (uint8_t i = 0; i < entry->src_ip_count; i++) {
+            if (entry->src_ips[i] == seg->src_ip) { found = 1; break; }
+        }
+        if (!found)
+            entry->src_ips[entry->src_ip_count++] = seg->src_ip;
+    }
 
     return evaluate(key, entry, out);
 }
