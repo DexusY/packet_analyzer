@@ -146,7 +146,7 @@ main()
   │                    ├── ap_feed_packet() update attacker profile
   │                    ├── detector.feed()  run each TCP detector
   │                    ├── udp_detector.feed() run each UDP detector
-  │                    │     └── alert? → log file + db_log_alert()
+  │                    │     └── alert? → log file + db_log_alert() (enqueue, non-blocking)
   │                    └── tick()           expire stale hash entries (1s)
   │
   ├── capture_destroy()         close socket, disable promisc
@@ -168,9 +168,10 @@ main()
 - **`main.c` knows nothing about specific attacks.** It only iterates over a
   `detector_t[]` array. Adding a new attack type = new directory in `modules/` +
   one registration line.
-- **Database is best-effort.** If `db_init()` fails, the sensor logs to files and
-  continues. `db_log_alert()` is called after the file write so a DB timeout never
-  delays detection.
+- **Database is best-effort and non-blocking.** If `db_init()` fails, the sensor
+  logs to files and continues. `db_log_alert()` enqueues to a ring buffer and
+  returns immediately — a dedicated writer thread handles the MySQL writes so a
+  slow or timing-out database never delays detection or capture.
 
 ---
 
@@ -339,7 +340,7 @@ At startup tcpwatch prints which source each module used:
 | `fin_injection` | 5 | 3 | — |
 | `session_hijack` | 8 (score) | 10 | — |
 | `sockstress` | 20 | 5 | 0.8 |
-| `udp_flood` | 500 | 1 | — |
+| `udp_flood` | 2000 | 1 | — |
 | `udp_port_scan` | 20 | 5 | — |
 | `dns_amplification` | 100 | 1 | — |
 | `ntp_amplification` | 100 | 1 | — |
@@ -371,7 +372,12 @@ Alert fires in detector.feed()
         ↓
 ap_record_alert()         update in-memory attacker profile
         ↓
-db_log_alert()            MySQL write (best-effort, non-blocking to file logging)
+log file write            immediate, synchronous
+        ↓
+db_log_alert()            enqueue (alert, segment) → 1024-slot ring buffer
+                          returns immediately — worker thread never blocks
+        ↓  (writer thread)
+do_log_alert()
         ├── UPSERT attacker_profiles   (INSERT … ON DUPLICATE KEY UPDATE)
         └── INSERT attack_events
 ```
@@ -438,10 +444,15 @@ compiled-in defaults. Max 32 sections, 8 keys each.
 
 ### `db_logger.c` — MySQL persistence
 
-Uses `libmysqlclient` prepared statements for all writes. Thread-safe under the
-existing `process_lock`. Detects transparent reconnects via MySQL thread-id delta
-and re-prepares all statements automatically. Graceful degradation: DB failures
-never interrupt capture or file logging.
+Uses `libmysqlclient` prepared statements for all writes. Alert writes are
+**asynchronous**: `db_log_alert()` is non-blocking — it enqueues an
+`(alert, segment)` pair into a 1024-slot ring buffer and returns immediately.
+A dedicated writer thread (`db_writer_loop`) drains the queue and executes the
+actual MySQL statements, keeping the capture/detection path latency-free. If
+the queue is full the alert is dropped rather than stalling a worker thread.
+Detects transparent reconnects via MySQL thread-id delta and re-prepares all
+statements automatically. Graceful degradation: DB failures never interrupt
+capture or file logging.
 
 ### `hash_utils.h` — shared hash functions
 
@@ -474,8 +485,8 @@ typedef struct {
 | `ack_scan` | src_ip | ≥ 20 unique dst ports with bare ACK in 5 s |
 | `synack_flood` | dst_ip | ≥ 200 SYN+ACK to same victim in 1 s |
 | `ack_flood` | dst_ip:dst_port | ≥ 1000 bare ACK to same endpoint in 1 s |
-| `rst_injection` | src→dst:port | ≥ 5 RST on same flow in 3 s |
-| `fin_injection` | src→dst:port | ≥ 5 FIN on same flow in 3 s |
+| `rst_injection` | full 4-tuple | ≥ 5 RST on same connection in 3 s |
+| `fin_injection` | full 4-tuple | ≥ 5 FIN on same connection in 3 s |
 | `session_hijack` | 4-tuple | suspicion score ≥ 8 in 10 s (TTL shift >10 hops + window shrink + SEQ anomaly) |
 | `sockstress` | src→dst:port | ≥ 20 zero-window ACK **and** ≥ 80 % zero-window ratio in 5 s |
 
@@ -487,13 +498,22 @@ three independent signals:
 | Signal | Points | Trigger |
 |--------|--------|---------|
 | TTL shift | 3 | TTL changed by more than 10 hops from baseline |
-| Window shrink | 2 | Advertised window fell below 1/4 of the established baseline |
-| SEQ backward | 4 | Sequence number jumped behind the high-water mark |
+| Window shrink | 2 | Advertised window fell below 1/4 of the established baseline **and** at least one TTL shift was already recorded on this flow |
+| SEQ backward | 4 | Sequence number jumped behind the high-water mark **and** at least one TTL shift was already recorded on this flow |
 | SEQ far ahead | 3 | Sequence number jumped > 200 000 bytes ahead |
 
-Score ≥ 8 within the 10-second window triggers an alert. Window *growth* (TCP
-slow-start) and CDN routing TTL jitter (≤ 10 hops) are explicitly not penalised
-to avoid false alarms on legitimate large downloads.
+Score ≥ 8 within the 10-second window triggers an alert.
+
+Three signals are **gated on a prior TTL shift** on the same flow: TTL shift is the
+only signal that proves the packet originated from a different network path.
+Without it, a backward SEQ is almost certainly a TCP retransmission (2 retransmits
+× 4 points would otherwise reach the threshold on any lossy connection), and
+window oscillation is normal on active TLS sessions. Only a SEQ jump > 200 000
+bytes forward remains unguarded — retransmissions go backward, not far ahead,
+so that signal does not suffer from the same ambiguity.
+
+Window *growth* (TCP slow-start) and CDN routing TTL jitter (≤ 10 hops) are
+also explicitly not penalised.
 
 ---
 
@@ -504,7 +524,7 @@ UDP modules use the same pattern but implement `udp_detector_t` (takes
 
 | Module | Key | Alert condition |
 |--------|-----|----------------|
-| `udp_flood` | dst_ip:dst_port | ≥ 500 UDP packets to same endpoint in 1 s |
+| `udp_flood` | dst_ip:dst_port | ≥ 2000 UDP packets to same endpoint in 1 s |
 | `udp_port_scan` | src_ip | ≥ 20 unique dst ports in 5 s |
 | `dns_amplification` | dst_ip | ≥ 100 DNS responses (src port 53, payload ≥ 64 B) in 1 s |
 | `ntp_amplification` | dst_ip | ≥ 100 NTP responses (src port 123, payload ≥ 100 B) in 1 s |
