@@ -1,5 +1,6 @@
 #include "attacker_profile.h"
 #include "capture.h"
+#include "capture_pcap.h"
 #include "config_parser.h"
 #include "db_logger.h"
 #include "parser.h"
@@ -36,11 +37,13 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_DETECTORS     16
-#define MAX_UDP_DETECTORS  8
+#define MAX_DETECTORS     32
+#define MAX_UDP_DETECTORS 16
 #define LOG_DIR       "logs"
 
-static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_running      = 1;
+static volatile sig_atomic_t g_reload       = 0;
+static int                   g_no_db_config = 0;
 static FILE *g_logfile = NULL;
 
 /* Format a timestamp into buf as "YYYY-MM-DD HH:MM:SS". */
@@ -108,16 +111,25 @@ static void signal_handler(int sig)
     g_running = 0;
 }
 
+static void sighup_handler(int sig)
+{
+    (void)sig;
+    g_reload = 1;
+}
+
 static void install_signal_handlers(void)
 {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = signal_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
 
+    sa.sa_handler = signal_handler;
     sigaction(SIGINT,  &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+
+    sa.sa_handler = sighup_handler;
+    sigaction(SIGHUP, &sa, NULL);
 }
 
 /* All detection modules registered here. */
@@ -125,6 +137,68 @@ static detector_t     detectors[MAX_DETECTORS];
 static int            detector_count = 0;
 static udp_detector_t udp_detectors[MAX_UDP_DETECTORS];
 static int            udp_detector_count = 0;
+
+typedef struct {
+    char interface[16];
+    char config_path[256];
+    char pid_path[256];
+    char replay_file[256];
+    int  verbose;
+    int  quiet;
+    int  daemonize;
+    int  workers;
+    int  no_db_config;
+    char db_host[128];
+    int  db_port;
+    char db_user[64];
+    char db_pass[128];
+    char db_name[64];
+} config_t;
+
+/* Compiled-in defaults — accessible to both register_detectors() and
+   reload_detectors() so SIGHUP can re-apply the same baseline. */
+typedef struct {
+    const char    *name;
+    detector_t   (*ctor)(void);
+    int      enabled;
+    uint32_t threshold;
+    uint32_t window_seconds;
+    float    completion_ratio;
+    uint32_t ban_duration;
+} tcp_def_t;
+
+typedef struct {
+    const char        *name;
+    udp_detector_t   (*ctor)(void);
+    int      enabled;
+    uint32_t threshold;
+    uint32_t window_seconds;
+    float    completion_ratio;
+    uint32_t ban_duration;
+} udp_def_t;
+
+static const tcp_def_t g_tcp_defs[] = {
+    { "syn_flood",      syn_flood_detector,      1,  200, 1, 0.2f, 300 },
+    { "port_scan",      port_scan_detector,      1,   20, 5, 0.0f, 600 },
+    { "fin_scan",       fin_scan_detector,       1,   20, 5, 0.0f, 600 },
+    { "xmas_scan",      xmas_scan_detector,      1,   20, 5, 0.0f, 600 },
+    { "ack_scan",       ack_scan_detector,       1,   20, 5, 0.0f, 600 },
+    { "synack_flood",   synack_flood_detector,   1,  200, 1, 0.0f, 300 },
+    { "ack_flood",      ack_flood_detector,      1,  200, 1, 0.0f, 300 },
+    { "rst_injection",  rst_injection_detector,  1,    5, 3, 0.0f, 600 },
+    { "fin_injection",  fin_injection_detector,  1,    5, 3, 0.0f, 600 },
+    { "session_hijack", session_hijack_detector, 1,    8,10, 0.0f, 600 },
+    { "sockstress",     sockstress_detector,     1,   20, 5, 0.8f, 600 },
+};
+
+static const udp_def_t g_udp_defs[] = {
+    { "udp_flood",               udp_flood_detector,               1, 500, 1, 0.0f, 300 },
+    { "udp_port_scan",           udp_port_scan_detector,           1,  20, 5, 0.0f, 600 },
+    { "dns_amplification",       dns_amplification_detector,       1, 100, 1, 0.0f, 300 },
+    { "ntp_amplification",       ntp_amplification_detector,       1, 100, 1, 0.0f, 300 },
+    { "ssdp_reflection",         ssdp_reflection_detector,         1, 100, 1, 0.0f, 300 },
+    { "memcached_amplification", memcached_amplification_detector, 1,  50, 1, 0.0f, 300 },
+};
 
 /*
  * Build a detector_config_t using a three-level priority chain:
@@ -155,97 +229,76 @@ static detector_config_t make_config(const char *name,
     config_get(name, &cfg);
 
     /* Layer 3: overlay with database attack_config (highest priority).
-       db_load_config() is a no-op when the DB is unavailable or the table
-       has no row for this module, so cfg is left intact in those cases. */
-    int db_rc = db_load_config(name, &cfg);
-    if (db_rc == 1)
-        fprintf(stderr, "[config] %-24s loaded from database\n", name);
-    else if (db_rc == 0)
-        fprintf(stderr, "[config] %-24s using file/default (no DB row)\n", name);
+       Skipped when --no-db-config is set; otherwise a no-op when the DB
+       is unavailable or the table has no row for this module. */
+    if (!g_no_db_config) {
+        int db_rc = db_load_config(name, &cfg);
+        if (db_rc == 1)
+            fprintf(stderr, "[config] %-24s loaded from database\n", name);
+    }
 
     return cfg;
 }
 
 static void register_detectors(void)
 {
-    struct {
-        const char *name;
-        detector_t (*ctor)(void);
-        int      enabled;
-        uint32_t threshold;
-        uint32_t window_seconds;
-        float    completion_ratio;
-        uint32_t ban_duration;
-    } defs[] = {
-        { "syn_flood",      syn_flood_detector,      1,  200, 1, 0.2f, 300 },
-        { "port_scan",      port_scan_detector,      1,   20, 5, 0.0f, 600 },
-        { "fin_scan",       fin_scan_detector,       1,   20, 5, 0.0f, 600 },
-        { "xmas_scan",      xmas_scan_detector,      1,   20, 5, 0.0f, 600 },
-        { "ack_scan",       ack_scan_detector,       1,   20, 5, 0.0f, 600 },
-        { "synack_flood",   synack_flood_detector,   1,  200, 1, 0.0f, 300 },
-        { "ack_flood",      ack_flood_detector,      1,  200, 1, 0.0f, 300 },
-        { "rst_injection",  rst_injection_detector,  1,    5, 3, 0.0f, 600 },
-        { "fin_injection",  fin_injection_detector,  1,    5, 3, 0.0f, 600 },
-        { "session_hijack", session_hijack_detector, 1,    8,10, 0.0f, 600 },
-        { "sockstress",     sockstress_detector,     1,   20, 5, 0.8f, 600 },
-    };
-
-    int count = (int)(sizeof(defs) / sizeof(defs[0]));
-    for (int i = 0; i < count && detector_count < MAX_DETECTORS; i++) {
+    int n = (int)(sizeof(g_tcp_defs) / sizeof(g_tcp_defs[0]));
+    for (int i = 0; i < n && detector_count < MAX_DETECTORS; i++) {
         detector_config_t cfg = make_config(
-            defs[i].name, defs[i].enabled, defs[i].threshold,
-            defs[i].window_seconds, defs[i].completion_ratio,
-            defs[i].ban_duration);
-
-        detectors[detector_count] = defs[i].ctor();
+            g_tcp_defs[i].name, g_tcp_defs[i].enabled, g_tcp_defs[i].threshold,
+            g_tcp_defs[i].window_seconds, g_tcp_defs[i].completion_ratio,
+            g_tcp_defs[i].ban_duration);
+        detectors[detector_count] = g_tcp_defs[i].ctor();
         detectors[detector_count].init(&cfg);
         detector_count++;
     }
 
-    /* UDP detection modules. */
-    struct {
-        const char *name;
-        udp_detector_t (*ctor)(void);
-        int      enabled;
-        uint32_t threshold;
-        uint32_t window_seconds;
-        float    completion_ratio;
-        uint32_t ban_duration;
-    } udp_defs[] = {
-        { "udp_flood",                udp_flood_detector,                1, 500, 1, 0.0f, 300 },
-        { "udp_port_scan",            udp_port_scan_detector,            1,  20, 5, 0.0f, 600 },
-        { "dns_amplification",        dns_amplification_detector,        1, 100, 1, 0.0f, 300 },
-        { "ntp_amplification",        ntp_amplification_detector,        1, 100, 1, 0.0f, 300 },
-        { "ssdp_reflection",          ssdp_reflection_detector,          1, 100, 1, 0.0f, 300 },
-        { "memcached_amplification",  memcached_amplification_detector,  1,  50, 1, 0.0f, 300 },
-    };
-
-    int udp_count = (int)(sizeof(udp_defs) / sizeof(udp_defs[0]));
-    for (int i = 0; i < udp_count && udp_detector_count < MAX_UDP_DETECTORS; i++) {
+    int nu = (int)(sizeof(g_udp_defs) / sizeof(g_udp_defs[0]));
+    for (int i = 0; i < nu && udp_detector_count < MAX_UDP_DETECTORS; i++) {
         detector_config_t cfg = make_config(
-            udp_defs[i].name, udp_defs[i].enabled, udp_defs[i].threshold,
-            udp_defs[i].window_seconds, udp_defs[i].completion_ratio,
-            udp_defs[i].ban_duration);
-
-        udp_detectors[udp_detector_count] = udp_defs[i].ctor();
+            g_udp_defs[i].name, g_udp_defs[i].enabled, g_udp_defs[i].threshold,
+            g_udp_defs[i].window_seconds, g_udp_defs[i].completion_ratio,
+            g_udp_defs[i].ban_duration);
+        udp_detectors[udp_detector_count] = g_udp_defs[i].ctor();
         udp_detectors[udp_detector_count].init(&cfg);
         udp_detector_count++;
     }
 }
 
-typedef struct {
-    char interface[16];
-    char config_path[256];
-    int  verbose;
-    int  quiet;
-    int  daemonize;
-    int  workers;
-    char db_host[128];
-    int  db_port;
-    char db_user[64];
-    char db_pass[128];
-    char db_name[64];
-} config_t;
+/* Re-read config and re-init all detectors — called on SIGHUP. */
+static void reload_detectors(const config_t *cfg)
+{
+    if (cfg->config_path[0] != '\0') {
+        config_free();
+        if (config_load(cfg->config_path) < 0)
+            log_write("SIGHUP: could not reload '%s'", cfg->config_path);
+        else
+            log_write("SIGHUP: reloaded config from '%s'", cfg->config_path);
+    }
+
+    int n = (int)(sizeof(g_tcp_defs) / sizeof(g_tcp_defs[0]));
+    for (int i = 0; i < detector_count && i < n; i++) {
+        detector_config_t dc = make_config(
+            g_tcp_defs[i].name, g_tcp_defs[i].enabled, g_tcp_defs[i].threshold,
+            g_tcp_defs[i].window_seconds, g_tcp_defs[i].completion_ratio,
+            g_tcp_defs[i].ban_duration);
+        detectors[i].init(&dc);
+    }
+
+    int nu = (int)(sizeof(g_udp_defs) / sizeof(g_udp_defs[0]));
+    for (int i = 0; i < udp_detector_count && i < nu; i++) {
+        detector_config_t dc = make_config(
+            g_udp_defs[i].name, g_udp_defs[i].enabled, g_udp_defs[i].threshold,
+            g_udp_defs[i].window_seconds, g_udp_defs[i].completion_ratio,
+            g_udp_defs[i].ban_duration);
+        udp_detectors[i].init(&dc);
+    }
+
+    log_write("SIGHUP: %d TCP + %d UDP detectors reloaded",
+              detector_count, udp_detector_count);
+    if (!cfg->quiet)
+        printf("[tcpwatch] config reloaded via SIGHUP\n");
+}
 
 static void print_usage(const char *prog)
 {
@@ -258,7 +311,15 @@ static void print_usage(const char *prog)
            "  -q, --quiet              Quiet mode (suppress stdout, only write to log)\n"
            "  -d, --daemon             Run as a background daemon\n"
            "  -w, --workers <n>        Number of worker threads (default: %d)\n"
+           "      --pidfile <path>     Write PID to file (default: /var/run/tcpwatch.pid)\n"
+           "      --replay <file>      Replay a .pcap file instead of live capture\n"
+           "                           (requires: make PCAP=1)\n"
+           "      --no-db-config       Use file/defaults for thresholds; ignore attack_config table\n"
            "  -h, --help               Show this message\n"
+           "\n"
+           "Config source priority (highest wins): database > config file > compiled defaults.\n"
+           "Use --no-db-config to pin thresholds to the config file even when DB is connected.\n"
+           "Send SIGHUP to reload thresholds without restarting: kill -HUP $(cat /var/run/tcpwatch.pid)\n"
            "\n"
            "Database (env vars):\n"
            "  TCPWATCH_DB_HOST         MySQL host    (default: db)\n"
@@ -295,15 +356,22 @@ static config_t parse_args(int argc, char *argv[])
         cfg.db_port = (port_str && port_str[0]) ? atoi(port_str) : 3306;
     }
 
+#define OPT_NO_DB_CONFIG 256
+#define OPT_PIDFILE      257
+#define OPT_REPLAY       258
+
     static const struct option long_opts[] = {
-        {"interface", required_argument, NULL, 'i'},
-        {"config",    required_argument, NULL, 'c'},
-        {"verbose",   no_argument,       NULL, 'v'},
-        {"quiet",     no_argument,       NULL, 'q'},
-        {"daemon",    no_argument,       NULL, 'd'},
-        {"workers",   required_argument, NULL, 'w'},
-        {"help",      no_argument,       NULL, 'h'},
-        {NULL,        0,                 NULL,  0 }
+        {"interface",    required_argument, NULL, 'i'},
+        {"config",       required_argument, NULL, 'c'},
+        {"verbose",      no_argument,       NULL, 'v'},
+        {"quiet",        no_argument,       NULL, 'q'},
+        {"daemon",       no_argument,       NULL, 'd'},
+        {"workers",      required_argument, NULL, 'w'},
+        {"pidfile",      required_argument, NULL, OPT_PIDFILE},
+        {"replay",       required_argument, NULL, OPT_REPLAY},
+        {"no-db-config", no_argument,       NULL, OPT_NO_DB_CONFIG},
+        {"help",         no_argument,       NULL, 'h'},
+        {NULL,           0,                 NULL,  0 }
     };
 
     int opt;
@@ -325,10 +393,26 @@ static config_t parse_args(int argc, char *argv[])
                 if (cfg.workers < 1) cfg.workers = 1;
                 if (cfg.workers > 32) cfg.workers = 32;
                 break;
+            case OPT_PIDFILE:
+                strncpy(cfg.pid_path, optarg, sizeof(cfg.pid_path) - 1);
+                cfg.pid_path[sizeof(cfg.pid_path) - 1] = '\0';
+                break;
+            case OPT_REPLAY:
+                strncpy(cfg.replay_file, optarg, sizeof(cfg.replay_file) - 1);
+                cfg.replay_file[sizeof(cfg.replay_file) - 1] = '\0';
+                break;
+            case OPT_NO_DB_CONFIG: cfg.no_db_config = 1; break;
             case 'h': print_usage(argv[0]); exit(EXIT_SUCCESS);
             default:  print_usage(argv[0]); exit(EXIT_FAILURE);
         }
     }
+
+    if (cfg.pid_path[0] == '\0')
+        strncpy(cfg.pid_path, "/var/run/tcpwatch.pid", sizeof(cfg.pid_path) - 1);
+
+#undef OPT_NO_DB_CONFIG
+#undef OPT_PIDFILE
+#undef OPT_REPLAY
 
     return cfg;
 }
@@ -337,23 +421,6 @@ static config_t parse_args(int argc, char *argv[])
 /*  Daemonization — standard POSIX double-fork approach               */
 /* ------------------------------------------------------------------ */
 
-/*
- * daemonize() detaches the process from the controlling terminal so it
- * can run as a background service.
- *
- * Steps:
- *   1. fork()    — parent exits, child continues in background.
- *   2. setsid()  — create a new session so the child is no longer
- *                  associated with the original terminal.
- *   3. fork()    — second fork ensures the daemon cannot reacquire a
- *                  controlling terminal (it is no longer a session leader).
- *   4. chdir()   — change to "/" so the daemon does not hold any
- *                  directory mount busy.
- *   5. Redirect stdin/stdout/stderr to /dev/null so stray writes do
- *      not fail and no terminal I/O is attempted.
- *
- * Returns 0 on success, -1 on error.
- */
 static int daemonize_process(void)
 {
     pid_t pid;
@@ -409,6 +476,28 @@ static int daemonize_process(void)
 }
 
 /* ------------------------------------------------------------------ */
+/*  PID file                                                          */
+/* ------------------------------------------------------------------ */
+
+static void pidfile_write(const char *path)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "[tcpwatch] cannot write pidfile %s: %s\n",
+                path, strerror(errno));
+        return;
+    }
+    fprintf(f, "%d\n", (int)getpid());
+    fclose(f);
+}
+
+static void pidfile_remove(const char *path)
+{
+    if (path && path[0] != '\0')
+        unlink(path);
+}
+
+/* ------------------------------------------------------------------ */
 /*  Producer callback — pushes raw frames into the ring buffer        */
 /* ------------------------------------------------------------------ */
 
@@ -426,9 +515,10 @@ int main(int argc, char *argv[])
 {
     config_t cfg = parse_args(argc, argv);
 
-    /* -v and -q are mutually exclusive; -q wins if both are set. */
     if (cfg.quiet)
         cfg.verbose = 0;
+
+    g_no_db_config = cfg.no_db_config;
 
     /* Daemonize early — before opening sockets or spawning threads.
        After this call stdin/stdout/stderr are /dev/null, so all user-
@@ -448,15 +538,21 @@ int main(int argc, char *argv[])
             fprintf(stderr, "[tcpwatch] warning: logging disabled\n");
     }
 
+    pidfile_write(cfg.pid_path);
+
     if (!cfg.quiet) {
-        printf("[tcpwatch] starting on interface: %s\n", cfg.interface);
+        if (cfg.replay_file[0])
+            printf("[tcpwatch] replay mode: %s\n", cfg.replay_file);
+        else
+            printf("[tcpwatch] starting on interface: %s\n", cfg.interface);
         printf("[tcpwatch] worker threads: %d\n", cfg.workers);
         printf("[tcpwatch] ring buffer capacity: %d frames\n", RING_CAPACITY);
         printf("[tcpwatch] press Ctrl+C to stop\n");
     }
 
-    log_write("tcpwatch started on interface: %s  workers=%d  daemon=%d",
-              cfg.interface, cfg.workers, cfg.daemonize);
+    log_write("tcpwatch started  interface=%s  workers=%d  daemon=%d  replay=%s",
+              cfg.interface, cfg.workers, cfg.daemonize,
+              cfg.replay_file[0] ? cfg.replay_file : "none");
 
     if (cfg.config_path[0] != '\0') {
         if (config_load(cfg.config_path) < 0) {
@@ -520,20 +616,41 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    /* Open raw socket and run the capture loop (producer).
-       This blocks until g_running becomes 0 (signal). */
-    capture_t cap;
-    if (capture_init(&cap, cfg.interface) < 0) {
-        ring_shutdown(&ring);
-        worker_pool_stop(&pool);
-        ring_destroy(&ring);
-        return EXIT_FAILURE;
+    /* Open capture source and run the producer loop. */
+    if (cfg.replay_file[0]) {
+        /* --- Offline pcap replay --- */
+        capture_pcap_t pcap_cap;
+        if (capture_pcap_init(&pcap_cap, cfg.replay_file) < 0) {
+            ring_shutdown(&ring);
+            worker_pool_stop(&pool);
+            ring_destroy(&ring);
+            pidfile_remove(cfg.pid_path);
+            return EXIT_FAILURE;
+        }
+        capture_pcap_loop(&pcap_cap, &g_running, on_frame, &ring);
+        capture_pcap_destroy(&pcap_cap);
+    } else {
+        /* --- Live AF_PACKET capture with SIGHUP reload support --- */
+        capture_t cap;
+        if (capture_init(&cap, cfg.interface) < 0) {
+            ring_shutdown(&ring);
+            worker_pool_stop(&pool);
+            ring_destroy(&ring);
+            pidfile_remove(cfg.pid_path);
+            return EXIT_FAILURE;
+        }
+
+        while (g_running) {
+            capture_loop(&cap, &g_running, &g_reload, on_frame, &ring);
+            if (!g_running) break;
+            if (g_reload) {
+                g_reload = 0;
+                reload_detectors(&cfg);
+            }
+        }
+
+        capture_destroy(&cap);
     }
-
-    capture_loop(&cap, &g_running, on_frame, &ring);
-
-    /* Capture loop exited — begin orderly shutdown. */
-    capture_destroy(&cap);
 
     /* Tell workers there will be no more frames, then wait for them. */
     ring_shutdown(&ring);
@@ -570,6 +687,7 @@ int main(int argc, char *argv[])
     }
     db_close();
 
+    pidfile_remove(cfg.pid_path);
     log_write("tcpwatch stopped cleanly");
     log_close();
 

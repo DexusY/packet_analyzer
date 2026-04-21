@@ -76,6 +76,7 @@ typedef struct {
     time_t   last_activity;
 
     int      occupied;
+    int      alerted;
 } sh_entry_t;
 
 static detector_config_t sh_cfg;
@@ -190,6 +191,7 @@ static int sh_feed(const tcp_segment_t *seg, alert_t *out)
         e->win_shifts    = 0;
         e->seq_anomalies = 0;
         e->window_start  = now;
+        e->alerted       = 0;
     }
 
     /* --- Establish baselines from early packets -------------------- */
@@ -260,7 +262,9 @@ static int sh_feed(const tcp_segment_t *seg, alert_t *out)
     if (seq_before(e->seq_high, seg_end))
         e->seq_high = seg_end;
 
-    return build_alert(e, out);
+    int fired = build_alert(e, out);
+    if (fired && !e->alerted) { e->alerted = 1; return 1; }
+    return 0;
 }
 
 static void sh_tick(void)

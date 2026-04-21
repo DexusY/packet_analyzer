@@ -21,6 +21,7 @@ typedef struct {
     uint32_t ack_count;
     time_t   window_start;
     int      occupied;
+    int      alerted;
 } sf_entry_t;
 
 static detector_config_t sf_cfg;
@@ -144,7 +145,9 @@ static int sf_feed(const tcp_segment_t *seg, alert_t *out)
     if (is_synack) entry->synack_count++;
     if (is_ack)    entry->ack_count++;
 
-    return evaluate(key, entry, out);
+    int fired = evaluate(key, entry, out);
+    if (fired && !entry->alerted) { entry->alerted = 1; return 1; }
+    return 0;
 }
 
 static void sf_tick(void)

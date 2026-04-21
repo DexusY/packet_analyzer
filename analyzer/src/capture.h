@@ -17,9 +17,11 @@ typedef struct {
    Returns 0 on success, -1 on error (message printed to stderr). */
 int capture_init(capture_t *cap, const char *interface);
 
-/* Read frames until *running becomes 0, calling cb for each one.
-   user is passed through to the callback. */
+/* Read frames until *running becomes 0 or *reload becomes non-zero,
+   calling cb for each frame.  Returns immediately on SIGHUP so the
+   caller can reload config and call capture_loop again. */
 void capture_loop(capture_t *cap, volatile sig_atomic_t *running,
+                  volatile sig_atomic_t *reload,
                   capture_frame_cb cb, void *user);
 
 /* Disable promiscuous mode and close the socket. */

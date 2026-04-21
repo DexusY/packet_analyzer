@@ -31,6 +31,7 @@ typedef struct {
     uint64_t byte_count;
     time_t   window_start;
     int      occupied;
+    int      alerted;
 } sr_entry_t;
 
 static detector_config_t sr_cfg;
@@ -118,7 +119,9 @@ static int sr_feed(const udp_segment_t *seg, alert_t *out)
     entry->pkt_count++;
     entry->byte_count += seg->payload_len;
 
-    return evaluate(entry, out);
+    int fired = evaluate(entry, out);
+    if (fired && !entry->alerted) { entry->alerted = 1; return 1; }
+    return 0;
 }
 
 static void sr_tick(void)

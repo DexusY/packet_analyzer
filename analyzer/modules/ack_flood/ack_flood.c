@@ -29,6 +29,7 @@ typedef struct {
     uint32_t ack_count;
     time_t   window_start;
     int      occupied;
+    int      alerted;
 } af_entry_t;
 
 static detector_config_t af_cfg;
@@ -122,7 +123,9 @@ static int af_feed(const tcp_segment_t *seg, alert_t *out)
     if (entry->ack_count == 0) entry->src_ip = seg->src_ip;
     entry->ack_count++;
 
-    return evaluate(entry, out);
+    int fired = evaluate(entry, out);
+    if (fired && !entry->alerted) { entry->alerted = 1; return 1; }
+    return 0;
 }
 
 static void af_tick(void)

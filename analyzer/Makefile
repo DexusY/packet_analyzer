@@ -4,7 +4,15 @@ CFLAGS   := -std=c99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -
 LDFLAGS  := -lpthread $(shell mysql_config --libs 2>/dev/null || echo -lmysqlclient)
 TARGET   := tcpwatch
 
-SRCS     := src/main.c src/parser.c src/capture_impl.c src/attacker_profile.c \
+# Optional: enable pcap replay mode with: make PCAP=1
+PCAP     ?= 0
+ifeq ($(PCAP),1)
+CFLAGS  += -DHAVE_PCAP
+LDFLAGS += -lpcap
+endif
+
+SRCS     := src/main.c src/parser.c src/capture_impl.c src/capture_pcap.c \
+            src/attacker_profile.c \
             src/config_parser.c src/db_logger.c src/ring_buffer.c src/worker_pool.c \
             modules/detector.c modules/syn_flood/syn_flood.c \
             modules/port_scan/port_scan.c \

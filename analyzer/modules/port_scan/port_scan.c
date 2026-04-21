@@ -30,6 +30,7 @@ typedef struct {
     uint32_t syn_count;       /* total SYN packets in window  */
     time_t   window_start;
     int      occupied;
+    int      alerted;
 } ps_entry_t;
 
 static detector_config_t ps_cfg;
@@ -125,7 +126,9 @@ static int ps_feed(const tcp_segment_t *seg, alert_t *out)
     entry->syn_count++;
     port_set_add(entry->port_set, seg->dst_port, &entry->unique_ports);
 
-    return evaluate(entry, out);
+    int fired = evaluate(entry, out);
+    if (fired && !entry->alerted) { entry->alerted = 1; return 1; }
+    return 0;
 }
 
 static void ps_tick(void)

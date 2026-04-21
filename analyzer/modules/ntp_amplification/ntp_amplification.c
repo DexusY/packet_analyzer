@@ -32,6 +32,7 @@ typedef struct {
     uint64_t byte_count;
     time_t   window_start;
     int      occupied;
+    int      alerted;
 } na_entry_t;
 
 static detector_config_t na_cfg;
@@ -119,7 +120,9 @@ static int na_feed(const udp_segment_t *seg, alert_t *out)
     entry->pkt_count++;
     entry->byte_count += seg->payload_len;
 
-    return evaluate(entry, out);
+    int fired = evaluate(entry, out);
+    if (fired && !entry->alerted) { entry->alerted = 1; return 1; }
+    return 0;
 }
 
 static void na_tick(void)

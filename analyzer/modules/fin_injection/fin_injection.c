@@ -39,6 +39,7 @@ typedef struct {
     uint8_t  seq_count;             /* how many unique SEQ values */
     time_t   window_start;
     int      occupied;
+    int      alerted;
 } fi_entry_t;
 
 static detector_config_t fi_cfg;
@@ -151,7 +152,9 @@ static int fi_feed(const tcp_segment_t *seg, alert_t *out)
             entry->seq_set[entry->seq_count++] = seg->seq_num;
     }
 
-    return evaluate(entry, out);
+    int fired = evaluate(entry, out);
+    if (fired && !entry->alerted) { entry->alerted = 1; return 1; }
+    return 0;
 }
 
 static void fi_tick(void)

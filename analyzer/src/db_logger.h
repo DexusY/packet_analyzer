@@ -76,4 +76,12 @@ int db_load_config(const char *module_name, detector_config_t *out);
 /* Returns 1 if the database connection is alive, 0 otherwise. */
 int db_is_connected(void);
 
+/*
+ * Update attacker_profiles rows for src_ip with resolved rdns and total
+ * packet_count.  Must be called from the main thread only (after workers
+ * have stopped).  Safe to call when DB is unavailable — returns -1 silently.
+ */
+int db_flush_profile_meta(const char *src_ip, const char *rdns,
+                          uint64_t packet_count);
+
 #endif /* TCPWATCH_DB_LOGGER_H */

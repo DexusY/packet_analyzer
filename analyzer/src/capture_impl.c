@@ -1,6 +1,3 @@
-#define _DEFAULT_SOURCE
-#define _POSIX_C_SOURCE 200809L
-
 #include "capture.h"
 
 #include <errno.h>
@@ -113,6 +110,7 @@ int capture_init(capture_t *cap, const char *interface)
 }
 
 void capture_loop(capture_t *cap, volatile sig_atomic_t *running,
+                  volatile sig_atomic_t *reload,
                   capture_frame_cb cb, void *user)
 {
     uint8_t buf[CAPTURE_BUF_SIZE];
@@ -121,7 +119,10 @@ void capture_loop(capture_t *cap, volatile sig_atomic_t *running,
         ssize_t n = recvfrom(cap->fd, buf, sizeof(buf), 0, NULL, NULL);
 
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (reload && *reload) return;  /* SIGHUP — let caller reload */
+                continue;
+            }
             fprintf(stderr, "[error] recvfrom(): %s\n", strerror(errno));
             break;
         }

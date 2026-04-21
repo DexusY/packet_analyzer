@@ -28,6 +28,7 @@ typedef struct {
     uint32_t pkt_count;
     time_t   window_start;
     int      occupied;
+    int      alerted;
 } xs_entry_t;
 
 static detector_config_t xs_cfg;
@@ -108,7 +109,9 @@ static int xs_feed(const tcp_segment_t *seg, alert_t *out)
     entry->pkt_count++;
     port_set_add(entry->port_set, seg->dst_port, &entry->unique_ports);
 
-    return evaluate(entry, out);
+    int fired = evaluate(entry, out);
+    if (fired && !entry->alerted) { entry->alerted = 1; return 1; }
+    return 0;
 }
 
 static void xs_tick(void)

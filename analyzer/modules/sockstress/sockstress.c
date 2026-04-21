@@ -59,6 +59,7 @@ typedef struct {
     time_t   window_start;
 
     int      occupied;
+    int      alerted;
 } ss_entry_t;
 
 static detector_config_t ss_cfg;
@@ -160,7 +161,9 @@ static int ss_feed(const tcp_segment_t *seg, alert_t *out)
     if (seg->window_size <= TINY_WINDOW)
         e->zero_win_count++;
 
-    return evaluate(e, out);
+    int fired = evaluate(e, out);
+    if (fired && !e->alerted) { e->alerted = 1; return 1; }
+    return 0;
 }
 
 static void ss_tick(void)

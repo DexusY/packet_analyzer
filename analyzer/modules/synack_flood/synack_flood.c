@@ -29,6 +29,7 @@ typedef struct {
     uint32_t synack_count;
     time_t   window_start;
     int      occupied;
+    int      alerted;
 } saf_entry_t;
 
 static detector_config_t saf_cfg;
@@ -109,7 +110,9 @@ static int saf_feed(const tcp_segment_t *seg, alert_t *out)
 
     entry->synack_count++;
 
-    return evaluate(entry, out);
+    int fired = evaluate(entry, out);
+    if (fired && !entry->alerted) { entry->alerted = 1; return 1; }
+    return 0;
 }
 
 static void saf_tick(void)

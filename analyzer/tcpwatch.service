@@ -1,0 +1,30 @@
+[Unit]
+Description=tcpwatch network intrusion detection sensor
+After=network.target docker.service
+Wants=docker.service
+
+[Service]
+Type=forking
+PIDFile=/var/run/tcpwatch.pid
+ExecStart=/usr/local/bin/tcpwatch \
+    -i eno1 \
+    -c /etc/tcpwatch/thresholds.conf \
+    -d \
+    --pidfile /var/run/tcpwatch.pid
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+# Database connection — adjust before deploying
+Environment=TCPWATCH_DB_HOST=127.0.0.1
+Environment=TCPWATCH_DB_PORT=3306
+Environment=TCPWATCH_DB_USER=tcpwatch
+Environment=TCPWATCH_DB_PASS=changeme
+Environment=TCPWATCH_DB_NAME=tcpwatch_db
+
+# tcpwatch needs CAP_NET_RAW to open a raw socket
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target

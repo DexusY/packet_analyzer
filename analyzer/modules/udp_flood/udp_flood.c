@@ -30,6 +30,7 @@ typedef struct {
     uint8_t  src_ip_count;
     time_t   window_start;
     int      occupied;
+    int      alerted;
 } uf_entry_t;
 
 static detector_config_t uf_cfg;
@@ -147,7 +148,9 @@ static int uf_feed(const udp_segment_t *seg, alert_t *out)
             entry->src_ips[entry->src_ip_count++] = seg->src_ip;
     }
 
-    return evaluate(key, entry, out);
+    int fired = evaluate(key, entry, out);
+    if (fired && !entry->alerted) { entry->alerted = 1; return 1; }
+    return 0;
 }
 
 static void uf_tick(void)

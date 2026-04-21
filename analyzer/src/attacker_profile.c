@@ -1,4 +1,5 @@
 #include "attacker_profile.h"
+#include "db_logger.h"
 #include "parser.h"
 
 #include <errno.h>
@@ -505,6 +506,11 @@ void ap_dump_all(void)
     for (int i = 0; i < snap_count; i++) {
         resolve_rdns(&snapshot[i]);
         dump_one(&snapshot[i]);
+
+        char ip_str[16];
+        parser_ip_to_str(snapshot[i].src_ip, ip_str, sizeof(ip_str));
+        db_flush_profile_meta(ip_str, snapshot[i].rdns,
+                              (uint64_t)snapshot[i].total_packets);
     }
 
     if (snap_count > 0) {

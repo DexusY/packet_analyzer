@@ -15,12 +15,13 @@
 static MYSQL      *g_conn  = NULL;
 
 /* Prepared statements — one per DML operation. */
-static MYSQL_STMT *g_stmt_upsert_profile = NULL;
-static MYSQL_STMT *g_stmt_insert_event   = NULL;
-static MYSQL_STMT *g_stmt_session_start  = NULL;
-static MYSQL_STMT *g_stmt_session_stop   = NULL;
-static MYSQL_STMT *g_stmt_get_profile    = NULL;   /* [H1] pre-prepared */
-static MYSQL_STMT *g_stmt_load_config    = NULL;
+static MYSQL_STMT *g_stmt_upsert_profile     = NULL;
+static MYSQL_STMT *g_stmt_insert_event       = NULL;
+static MYSQL_STMT *g_stmt_session_start      = NULL;
+static MYSQL_STMT *g_stmt_session_stop       = NULL;
+static MYSQL_STMT *g_stmt_get_profile        = NULL;   /* [H1] pre-prepared */
+static MYSQL_STMT *g_stmt_load_config        = NULL;
+static MYSQL_STMT *g_stmt_flush_profile_meta = NULL;
 
 /* Saved config for re-prepare after reconnect [M3]. */
 static db_config_t g_saved_cfg;
@@ -101,12 +102,13 @@ static MYSQL_STMT *prepare(const char *sql)
 
 static void close_stmts(void)
 {
-    if (g_stmt_upsert_profile) { mysql_stmt_close(g_stmt_upsert_profile); g_stmt_upsert_profile = NULL; }
-    if (g_stmt_insert_event)   { mysql_stmt_close(g_stmt_insert_event);   g_stmt_insert_event   = NULL; }
-    if (g_stmt_session_start)  { mysql_stmt_close(g_stmt_session_start);  g_stmt_session_start  = NULL; }
-    if (g_stmt_session_stop)   { mysql_stmt_close(g_stmt_session_stop);   g_stmt_session_stop   = NULL; }
-    if (g_stmt_get_profile)    { mysql_stmt_close(g_stmt_get_profile);    g_stmt_get_profile    = NULL; }
-    if (g_stmt_load_config)    { mysql_stmt_close(g_stmt_load_config);    g_stmt_load_config    = NULL; }
+    if (g_stmt_upsert_profile)     { mysql_stmt_close(g_stmt_upsert_profile);     g_stmt_upsert_profile     = NULL; }
+    if (g_stmt_insert_event)       { mysql_stmt_close(g_stmt_insert_event);       g_stmt_insert_event       = NULL; }
+    if (g_stmt_session_start)      { mysql_stmt_close(g_stmt_session_start);      g_stmt_session_start      = NULL; }
+    if (g_stmt_session_stop)       { mysql_stmt_close(g_stmt_session_stop);       g_stmt_session_stop       = NULL; }
+    if (g_stmt_get_profile)        { mysql_stmt_close(g_stmt_get_profile);        g_stmt_get_profile        = NULL; }
+    if (g_stmt_load_config)        { mysql_stmt_close(g_stmt_load_config);        g_stmt_load_config        = NULL; }
+    if (g_stmt_flush_profile_meta) { mysql_stmt_close(g_stmt_flush_profile_meta); g_stmt_flush_profile_meta = NULL; }
 }
 
 static int prepare_all(void)
@@ -162,6 +164,14 @@ static int prepare_all(void)
         " WHERE attack_type_id = ?");
     if (!g_stmt_load_config) return -1;
 
+    /* Update rdns and packet_count for all rows of a given source_ip.
+       Called once per attacker on clean shutdown, after rdns resolution. */
+    g_stmt_flush_profile_meta = prepare(
+        "UPDATE attacker_profiles"
+        " SET rdns = ?, packet_count = ?"
+        " WHERE source_ip = ?");
+    if (!g_stmt_flush_profile_meta) return -1;
+
     return 0;
 }
 
@@ -202,17 +212,23 @@ static int db_ensure_connection(void)
 static int seed_attack_types(void)
 {
     static const struct { const char *name; const char *category; } types[] = {
-        { "syn_flood",      "flood"     },
-        { "port_scan",      "scan"      },
-        { "fin_scan",       "scan"      },
-        { "xmas_scan",      "scan"      },
-        { "ack_scan",       "scan"      },
-        { "synack_flood",   "flood"     },
-        { "ack_flood",      "flood"     },
-        { "rst_injection",  "injection" },
-        { "fin_injection",  "injection" },
-        { "session_hijack", "hijack"    },
-        { "sockstress",     "flood"     },
+        { "syn_flood",               "flood"         },
+        { "port_scan",               "scan"          },
+        { "fin_scan",                "scan"          },
+        { "xmas_scan",               "scan"          },
+        { "ack_scan",                "scan"          },
+        { "synack_flood",            "flood"         },
+        { "ack_flood",               "flood"         },
+        { "rst_injection",           "injection"     },
+        { "fin_injection",           "injection"     },
+        { "session_hijack",          "hijack"        },
+        { "sockstress",              "flood"         },
+        { "udp_flood",               "flood"         },
+        { "udp_port_scan",           "scan"          },
+        { "dns_amplification",       "amplification" },
+        { "ntp_amplification",       "amplification" },
+        { "ssdp_reflection",         "amplification" },
+        { "memcached_amplification", "amplification" },
     };
 
     int count = (int)(sizeof(types) / sizeof(types[0]));
@@ -730,6 +746,46 @@ int db_is_connected(void)
 {
     if (!g_conn) return 0;
     return mysql_ping(g_conn) == 0 ? 1 : 0;
+}
+
+int db_flush_profile_meta(const char *src_ip, const char *rdns,
+                          uint64_t packet_count)
+{
+    if (!g_conn || !g_stmt_flush_profile_meta) return -1;
+    if (!src_ip) return -1;
+
+    if (db_ensure_connection() < 0) return -1;
+
+    const char *rdns_val = (rdns && rdns[0]) ? rdns : "";
+
+    MYSQL_BIND p[3];
+    memset(p, 0, sizeof(p));
+
+    unsigned long rdns_len = (unsigned long)strlen(rdns_val);
+    p[0].buffer_type   = MYSQL_TYPE_STRING;
+    p[0].buffer        = (void *)rdns_val;
+    p[0].buffer_length = (unsigned long)(rdns_len + 1);
+    p[0].length        = &rdns_len;
+
+    p[1].buffer_type = MYSQL_TYPE_LONGLONG;
+    p[1].buffer      = &packet_count;
+    p[1].is_unsigned = 1;
+
+    unsigned long ip_len = (unsigned long)strlen(src_ip);
+    p[2].buffer_type   = MYSQL_TYPE_STRING;
+    p[2].buffer        = (void *)src_ip;
+    p[2].buffer_length = (unsigned long)(ip_len + 1);
+    p[2].length        = &ip_len;
+
+    if (mysql_stmt_bind_param(g_stmt_flush_profile_meta, p) != 0) {
+        db_stmt_perror("flush_profile_meta bind", g_stmt_flush_profile_meta);
+        return -1;
+    }
+    if (mysql_stmt_execute(g_stmt_flush_profile_meta) != 0) {
+        db_stmt_perror("flush_profile_meta execute", g_stmt_flush_profile_meta);
+        return -1;
+    }
+    return 0;
 }
 
 void db_close(void)
